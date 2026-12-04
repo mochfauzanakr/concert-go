@@ -309,6 +309,7 @@ func (u *EventUsecase) CreateEvent(
 	req request.UpsertEventRequest,
 	bannerHeader *multipart.FileHeader,
 ) (*response.EventDetailResponse, error) {
+	var leadOrg *response.EventOrganizerSummaryResponse
 	if u.organizerRepo != nil {
 		profile, err := u.organizerRepo.FindByUserID(ctx, organizerID)
 		if err != nil {
@@ -316,6 +317,24 @@ func (u *EventUsecase) CreateEvent(
 		}
 		if profile == nil {
 			return nil, exception.UnprocessableEntity("organizer profile must be completed before creating an event")
+		}
+		profileID := profile.ID
+		leadOrg = &response.EventOrganizerSummaryResponse{
+			UserID:    organizerID,
+			ProfileID: &profileID,
+			OrgName:   profile.OrgName,
+			LogoURL:   profile.LogoURL,
+		}
+	} else if u.userRepo != nil {
+		user, err := u.userRepo.FindByID(ctx, organizerID)
+		if err != nil {
+			return nil, err
+		}
+		if user != nil {
+			leadOrg = &response.EventOrganizerSummaryResponse{
+				UserID:  organizerID,
+				OrgName: user.Name,
+			}
 		}
 	}
 
@@ -347,7 +366,30 @@ func (u *EventUsecase) CreateEvent(
 	if err := u.eventRepo.Create(ctx, ev); err != nil {
 		return nil, err
 	}
-	return u.buildEventDetail(ctx, ev)
+	return &response.EventDetailResponse{
+		ID:            ev.ID,
+		Name:          ev.Name,
+		Description:   ev.Description,
+		BannerURL:     ev.BannerURL,
+		Category:      ev.Category,
+		City:          ev.City,
+		Location:      ev.Location,
+		StartTime:     ev.StartTime,
+		EndTime:       ev.EndTime,
+		Status:        ev.Status,
+		InventoryMode: ev.InventoryMode,
+		LeadOrganizer: leadOrg,
+		CoOrganizers:  []response.EventCoOrganizerResponse{},
+		Artists:       []response.EventArtistResponse{},
+		// ponytail: ticket/inventory summary defaults to zero until FD-5.0 tables are implemented
+		TicketSummary: response.EventTicketSummaryResponse{
+			TotalAvailable: 0,
+			LowestPrice:    nil,
+			SoldOut:        false,
+		},
+		CreatedAt: ev.CreatedAt,
+		UpdatedAt: ev.UpdatedAt,
+	}, nil
 }
 
 // UpdateEvent updates event metadata and optional banner for the Lead Organizer (F-4.2).
@@ -437,375 +479,4 @@ func (u *EventUsecase) UpdateEventStatus(
 	}
 	ev.Status = status
 	return u.buildEventDetail(ctx, ev)
-}
-
-// GetArtists returns paginated master artists (F-4.3).
-func (u *EventUsecase) GetArtists(ctx context.Context, req request.GetArtistListRequest) (*response.PageResponse[response.EventArtistResponse], error) {
-	req.Normalize(20)
-
-	filter := repository.ArtistFilter{
-		Search:    req.Search,
-		StartDate: req.StartDate,
-		EndDate:   req.EndDate,
-		SortBy:    req.SortBy,
-		SortOrder: req.SortOrder,
-		Limit:     req.PageSize,
-		Offset:    model.CalculateOffset(req.Page, req.PageSize),
-	}
-
-	artists, total, err := u.eventRepo.FindAllArtists(ctx, filter)
-	if err != nil {
-		return nil, err
-	}
-
-	items := make([]response.EventArtistResponse, 0, len(artists))
-	for _, a := range artists {
-		items = append(items, response.EventArtistResponse{
-			ID:        a.ID,
-			Name:      a.Name,
-			Bio:       a.Bio,
-			AvatarURL: a.AvatarURL,
-		})
-	}
-	return &response.PageResponse[response.EventArtistResponse]{
-		Items:      items,
-		Pagination: model.BuildPagination(total, req.Page, req.PageSize),
-	}, nil
-}
-
-// CreateArtist creates a master artist profile with optional avatar upload (F-4.3).
-func (u *EventUsecase) CreateArtist(
-	ctx context.Context,
-	req request.CreateArtistRequest,
-	avatarHeader *multipart.FileHeader,
-) (*response.EventArtistResponse, error) {
-	name := strings.TrimSpace(req.Name)
-	if len(name) < 2 || len(name) > 150 {
-		return nil, exception.BadRequest("name must be between 2 and 150 characters")
-	}
-
-	var bioPtr *string
-	if bio := strings.TrimSpace(req.Bio); bio != "" {
-		bioPtr = &bio
-	}
-
-	avatarURL, err := u.uploadOptionalImage(ctx, avatarHeader, "artists")
-	if err != nil {
-		return nil, err
-	}
-
-	artist := &entity.Artist{
-		ID:        uuid.New(),
-		Name:      name,
-		Bio:       bioPtr,
-		AvatarURL: avatarURL,
-	}
-	if err := u.eventRepo.CreateArtist(ctx, artist); err != nil {
-		return nil, err
-	}
-
-	return &response.EventArtistResponse{
-		ID:        artist.ID,
-		Name:      artist.Name,
-		Bio:       artist.Bio,
-		AvatarURL: artist.AvatarURL,
-	}, nil
-}
-
-func (u *EventUsecase) canManageEventLineup(ctx context.Context, actorID uuid.UUID, actorRoleID *int, ev *entity.Event) (bool, error) {
-	if actorRoleID != nil && u.roleRepo != nil {
-		role, err := u.roleRepo.FindByID(ctx, *actorRoleID)
-		if err != nil {
-			return false, err
-		}
-		if role != nil {
-			roleName := strings.ToUpper(role.Name)
-			if roleName == "SUPER_ADMIN" || roleName == "ADMIN" {
-				return true, nil
-			}
-		}
-	}
-	return ev.OrganizerID == actorID, nil
-}
-
-// AddEventArtist attaches an existing artist to an event's lineup (F-4.3).
-func (u *EventUsecase) AddEventArtist(
-	ctx context.Context,
-	actorID uuid.UUID,
-	actorRoleID *int,
-	eventID uuid.UUID,
-	req request.AddEventArtistRequest,
-) (*response.EventArtistResponse, error) {
-	artistID, err := uuid.Parse(strings.TrimSpace(req.ArtistID))
-	if err != nil {
-		return nil, exception.BadRequest("invalid artistId format")
-	}
-
-	ev, err := u.eventRepo.FindByID(ctx, eventID)
-	if err != nil {
-		return nil, err
-	}
-	if ev == nil {
-		return nil, exception.NotFound("event not found")
-	}
-
-	allowed, err := u.canManageEventLineup(ctx, actorID, actorRoleID, ev)
-	if err != nil {
-		return nil, err
-	}
-	if !allowed {
-		return nil, exception.Forbidden("you do not have permission to manage this event lineup")
-	}
-
-	artist, err := u.eventRepo.FindArtistByID(ctx, artistID)
-	if err != nil {
-		return nil, err
-	}
-	if artist == nil {
-		return nil, exception.NotFound("artist not found")
-	}
-
-	exists, err := u.eventRepo.IsEventArtist(ctx, eventID, artistID)
-	if err != nil {
-		return nil, err
-	}
-	if exists {
-		return nil, exception.Conflict("artist is already in the event lineup")
-	}
-
-	if err := u.eventRepo.AddEventArtist(ctx, eventID, artistID); err != nil {
-		return nil, err
-	}
-
-	return &response.EventArtistResponse{
-		ID:        artist.ID,
-		Name:      artist.Name,
-		Bio:       artist.Bio,
-		AvatarURL: artist.AvatarURL,
-	}, nil
-}
-
-// RemoveEventArtist removes an artist from an event's lineup (F-4.3).
-func (u *EventUsecase) RemoveEventArtist(
-	ctx context.Context,
-	actorID uuid.UUID,
-	actorRoleID *int,
-	eventID uuid.UUID,
-	artistID uuid.UUID,
-) error {
-	ev, err := u.eventRepo.FindByID(ctx, eventID)
-	if err != nil {
-		return err
-	}
-	if ev == nil {
-		return exception.NotFound("event not found")
-	}
-
-	allowed, err := u.canManageEventLineup(ctx, actorID, actorRoleID, ev)
-	if err != nil {
-		return err
-	}
-	if !allowed {
-		return exception.Forbidden("you do not have permission to manage this event lineup")
-	}
-
-	removed, err := u.eventRepo.RemoveEventArtist(ctx, eventID, artistID)
-	if err != nil {
-		return err
-	}
-	if !removed {
-		return exception.NotFound("artist not found in event lineup")
-	}
-	return nil
-}
-
-// GetEventTeam lists assigned CO_ORGANIZER and STAFF members for an event (F-4.4).
-func (u *EventUsecase) GetEventTeam(ctx context.Context, organizerID, eventID uuid.UUID) ([]response.EventTeamMemberResponse, error) {
-	ev, err := u.eventRepo.FindByID(ctx, eventID)
-	if err != nil {
-		return nil, err
-	}
-	if ev == nil {
-		return nil, exception.NotFound("event not found")
-	}
-	if ev.OrganizerID != organizerID {
-		return nil, exception.Forbidden("only the lead organizer can view event team")
-	}
-
-	members, err := u.eventRepo.FindTeamByEventID(ctx, eventID)
-	if err != nil {
-		return nil, err
-	}
-
-	result := make([]response.EventTeamMemberResponse, 0, len(members))
-	for _, m := range members {
-		item := response.EventTeamMemberResponse{
-			ID:          m.ID,
-			EventID:     m.EventID,
-			UserID:      m.UserID,
-			Name:        m.Name,
-			Email:       m.Email,
-			OrgName:     m.OrgName,
-			AvatarURL:   m.AvatarURL,
-			RoleInEvent: m.RoleInEvent,
-			Status:      m.Status,
-			AssignedAt:  m.AssignedAt,
-		}
-		if item.Name == "" && u.userRepo != nil {
-			if user, err := u.userRepo.FindByID(ctx, m.UserID); err == nil && user != nil {
-				item.Name = user.Name
-				item.Email = user.Email
-				item.AvatarURL = user.AvatarURL
-				item.Status = user.Status
-			}
-		}
-		if item.OrgName == nil && item.RoleInEvent == entity.EventRoleCoOrganizer && u.organizerRepo != nil {
-			if profile, err := u.organizerRepo.FindByUserID(ctx, m.UserID); err == nil && profile != nil {
-				orgName := profile.OrgName
-				item.OrgName = &orgName
-			}
-		}
-		result = append(result, item)
-	}
-	return result, nil
-}
-
-// AssignEventTeam assigns an active STAFF (owned by lead organizer) or CO_ORGANIZER to an event (F-4.4).
-func (u *EventUsecase) AssignEventTeam(
-	ctx context.Context,
-	organizerID uuid.UUID,
-	eventID uuid.UUID,
-	req request.AssignEventTeamRequest,
-) (*response.EventTeamMemberResponse, error) {
-	ev, err := u.eventRepo.FindByID(ctx, eventID)
-	if err != nil {
-		return nil, err
-	}
-	if ev == nil {
-		return nil, exception.NotFound("event not found")
-	}
-	if ev.OrganizerID != organizerID {
-		return nil, exception.Forbidden("only the lead organizer can assign event team members")
-	}
-
-	targetUserID, err := uuid.Parse(strings.TrimSpace(req.UserID))
-	if err != nil {
-		return nil, exception.BadRequest("invalid userId format")
-	}
-
-	roleInEvent := strings.ToUpper(strings.TrimSpace(req.RoleInEvent))
-	if roleInEvent != entity.EventRoleCoOrganizer && roleInEvent != entity.EventRoleStaff {
-		return nil, exception.BadRequest("roleInEvent must be CO_ORGANIZER or STAFF")
-	}
-
-	if u.userRepo == nil {
-		return nil, exception.Internal("user repository not configured", nil)
-	}
-	targetUser, err := u.userRepo.FindByID(ctx, targetUserID)
-	if err != nil {
-		return nil, err
-	}
-	if targetUser == nil {
-		return nil, exception.NotFound("target user not found")
-	}
-	if targetUser.Status != entity.UserStatusActive {
-		return nil, exception.UnprocessableEntity("target user must have ACTIVE status")
-	}
-
-	targetRoleName := ""
-	if targetUser.RoleID != nil && u.roleRepo != nil {
-		role, err := u.roleRepo.FindByID(ctx, *targetUser.RoleID)
-		if err != nil {
-			return nil, err
-		}
-		if role != nil {
-			targetRoleName = strings.ToUpper(role.Name)
-		}
-	}
-
-	var orgNamePtr *string
-	switch roleInEvent {
-	case entity.EventRoleStaff:
-		if targetRoleName != "STAFF" {
-			return nil, exception.UnprocessableEntity("target user must have STAFF role")
-		}
-		if u.organizerRepo == nil {
-			return nil, exception.Internal("organizer repository not configured", nil)
-		}
-		owned, err := u.organizerRepo.IsStaffOfOrganizer(ctx, organizerID, targetUserID)
-		if err != nil {
-			return nil, err
-		}
-		if !owned {
-			return nil, exception.Forbidden("target staff does not belong to your organization")
-		}
-	case entity.EventRoleCoOrganizer:
-		if targetUserID == organizerID {
-			return nil, exception.BadRequest("lead organizer cannot be assigned as CO_ORGANIZER")
-		}
-		if targetRoleName != "ORGANIZER" {
-			return nil, exception.UnprocessableEntity("target user must have ORGANIZER role")
-		}
-		if u.organizerRepo != nil {
-			if profile, err := u.organizerRepo.FindByUserID(ctx, targetUserID); err == nil && profile != nil {
-				orgName := profile.OrgName
-				orgNamePtr = &orgName
-			}
-		}
-	}
-
-	exists, err := u.eventRepo.IsTeamMember(ctx, eventID, targetUserID)
-	if err != nil {
-		return nil, err
-	}
-	if exists {
-		return nil, exception.Conflict("user is already assigned to this event team")
-	}
-
-	member := &entity.EventOrganizer{
-		ID:          uuid.New(),
-		EventID:     eventID,
-		UserID:      targetUserID,
-		RoleInEvent: roleInEvent,
-		AssignedAt:  time.Now(),
-	}
-	if err := u.eventRepo.AddTeamMember(ctx, member); err != nil {
-		return nil, err
-	}
-
-	return &response.EventTeamMemberResponse{
-		ID:          member.ID,
-		EventID:     member.EventID,
-		UserID:      member.UserID,
-		Name:        targetUser.Name,
-		Email:       targetUser.Email,
-		OrgName:     orgNamePtr,
-		AvatarURL:   targetUser.AvatarURL,
-		RoleInEvent: member.RoleInEvent,
-		Status:      targetUser.Status,
-		AssignedAt:  member.AssignedAt,
-	}, nil
-}
-
-// RemoveEventTeam unassigns a CO_ORGANIZER or STAFF member from an event (F-4.4).
-func (u *EventUsecase) RemoveEventTeam(ctx context.Context, organizerID, eventID, targetUserID uuid.UUID) error {
-	ev, err := u.eventRepo.FindByID(ctx, eventID)
-	if err != nil {
-		return err
-	}
-	if ev == nil {
-		return exception.NotFound("event not found")
-	}
-	if ev.OrganizerID != organizerID {
-		return exception.Forbidden("only the lead organizer can remove event team members")
-	}
-
-	removed, err := u.eventRepo.RemoveTeamMember(ctx, eventID, targetUserID)
-	if err != nil {
-		return err
-	}
-	if !removed {
-		return exception.NotFound("team member not found in this event")
-	}
-	return nil
 }
