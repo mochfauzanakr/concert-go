@@ -16,5 +16,6 @@ func TicketRoute(api *gin.RouterGroup, ticketHandler *handler.TicketHandler, jwt
 	protected.Use(middleware.AuthMiddleware(jwtSecret), middleware.RequireRole(roleRepo, "ORGANIZER"))
 	{
 		protected.POST("", ticketHandler.CreateTicketType)
+		protected.PUT("/:ticketTypeId", ticketHandler.UpdateTicketType)
 	}
 }

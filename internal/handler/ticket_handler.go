@@ -63,3 +63,34 @@ func (h *TicketHandler) CreateTicketType(c *gin.Context) {
 
 	util.RespondCreated(c, "Ticket type created successfully", res)
 }
+
+func (h *TicketHandler) UpdateTicketType(c *gin.Context) {
+	session, ok := requireSession(c)
+	if !ok {
+		return
+	}
+
+	eventID, ok := parseUUIDParam(c, "id", "event ID")
+	if !ok {
+		return
+	}
+
+	ticketTypeID, ok := parseUUIDParam(c, "ticketTypeId", "ticket type ID")
+	if !ok {
+		return
+	}
+
+	var req request.UpsertTicketTypeRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		util.RespondBadRequest(c, "Invalid input payload", err.Error())
+		return
+	}
+
+	res, err := h.ticketUsecase.UpdateTicketType(c.Request.Context(), session.UserID, eventID, ticketTypeID, req)
+	if err != nil {
+		util.RespondError(c, err)
+		return
+	}
+
+	util.RespondOK(c, "Ticket type updated successfully", res, nil)
+}

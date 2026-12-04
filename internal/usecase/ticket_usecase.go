@@ -314,3 +314,97 @@ func (u *TicketUsecase) CreateTicketType(
 	res := buildTicketTypeResponse(tt, inventories, nil, true, time.Now())
 	return &res, nil
 }
+
+// UpdateTicketType updates ticket type attributes and channel quotas while enforcing sales and seat invariants.
+func (u *TicketUsecase) UpdateTicketType(
+	ctx context.Context,
+	organizerID uuid.UUID,
+	eventID uuid.UUID,
+	ticketTypeID uuid.UUID,
+	req request.UpsertTicketTypeRequest,
+) (*response.TicketTypeResponse, error) {
+	ev, err := u.requireEditableEventForLead(ctx, organizerID, eventID)
+	if err != nil {
+		return nil, err
+	}
+
+	tt, err := u.ticketRepo.FindTicketTypeByID(ctx, ticketTypeID)
+	if err != nil {
+		return nil, err
+	}
+	if tt == nil || tt.EventID != eventID {
+		return nil, exception.NotFound("ticket type not found")
+	}
+
+	parsed, err := validateTicketTypeInput(req)
+	if err != nil {
+		return nil, err
+	}
+
+	if ev.InventoryMode == entity.InventoryModeOnlineOnly && parsed.offlineQuota != nil && *parsed.offlineQuota > 0 {
+		return nil, exception.BadRequest("offlineQuota is not allowed for ONLINE_ONLY events")
+	}
+
+	existingInvs, err := u.ticketRepo.FindInventoriesByTicketTypeID(ctx, tt.ID)
+	if err != nil {
+		return nil, err
+	}
+	seatCount, err := u.ticketRepo.CountSeatsByTicketTypeID(ctx, tt.ID)
+	if err != nil {
+		return nil, err
+	}
+
+	var onlineUsed, offlineUsed int
+	for _, inv := range existingInvs {
+		used := inv.Sold + inv.Reserved
+		switch inv.Channel {
+		case entity.InventoryChannelOnline:
+			onlineUsed = used
+		case entity.InventoryChannelOffline:
+			offlineUsed = used
+		}
+	}
+
+	if tt.SeatingType != parsed.seatingType && (seatCount > 0 || onlineUsed+offlineUsed > 0) {
+		return nil, exception.UnprocessableEntity("cannot change seatingType after seats are generated or tickets are sold or reserved")
+	}
+
+	minOnline := max(onlineUsed, seatCount)
+	if parsed.onlineQuota < minOnline {
+		return nil, exception.UnprocessableEntity("onlineQuota cannot be less than sold, reserved, or generated seats")
+	}
+	if ev.InventoryMode == entity.InventoryModeDualChannel && parsed.offlineQuota != nil && *parsed.offlineQuota < offlineUsed {
+		return nil, exception.UnprocessableEntity("offlineQuota cannot be less than sold or reserved offline tickets")
+	}
+
+	tt.Name = parsed.name
+	tt.Description = parsed.description
+	tt.SeatingType = parsed.seatingType
+
+	var updatedInvs []*entity.Inventory
+	var phases []*entity.PricingPhase
+	if err := u.tx.WithinTx(ctx, func(txCtx context.Context) error {
+		if err := u.ticketRepo.UpdateTicketType(txCtx, tt); err != nil {
+			return err
+		}
+		if _, err := u.ticketRepo.UpsertInventoryQuota(txCtx, tt.ID, entity.InventoryChannelOnline, parsed.onlineQuota); err != nil {
+			return err
+		}
+		if ev.InventoryMode == entity.InventoryModeDualChannel && parsed.offlineQuota != nil {
+			if _, err := u.ticketRepo.UpsertInventoryQuota(txCtx, tt.ID, entity.InventoryChannelOffline, *parsed.offlineQuota); err != nil {
+				return err
+			}
+		}
+		updatedInvs, err = u.ticketRepo.FindInventoriesByTicketTypeID(txCtx, tt.ID)
+		if err != nil {
+			return err
+		}
+		phases, err = u.ticketRepo.FindPricingPhasesByTicketTypeIDs(txCtx, []uuid.UUID{tt.ID})
+		return err
+	}); err != nil {
+		return nil, err
+	}
+
+	res := buildTicketTypeResponse(tt, updatedInvs, phases, true, time.Now())
+	return &res, nil
+}

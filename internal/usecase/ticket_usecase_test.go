@@ -347,3 +347,167 @@ func TestCreateTicketType(t *testing.T) {
 		}
 	})
 }
+
+func TestUpdateTicketType(t *testing.T) {
+	ctx := context.Background()
+	leadID := uuid.New()
+
+	t.Run("updates ticket type, upserts OFFLINE inventory after upgrade to DUAL_CHANNEL, and allows seatingType change when clean", func(t *testing.T) {
+		uc, ticketRepo, eventRepo, _ := setupTicketUsecase()
+		eventID := uuid.New()
+		eventRepo.SeedEvent(&entity.Event{
+			ID:            eventID,
+			OrganizerID:   leadID,
+			Name:          "Concert",
+			Status:        entity.EventStatusDraft,
+			InventoryMode: entity.InventoryModeDualChannel,
+		})
+		ttID := uuid.New()
+		ticketRepo.SeedTicketType(&entity.TicketType{
+			ID:          ttID,
+			EventID:     eventID,
+			Name:        "Old Name",
+			SeatingType: entity.SeatingTypeArea,
+		})
+		ticketRepo.SeedInventory(&entity.Inventory{
+			TicketTypeID: ttID,
+			Channel:      entity.InventoryChannelOnline,
+			Quota:        50,
+		})
+
+		offlineQuota := 30
+		res, err := uc.UpdateTicketType(ctx, leadID, eventID, ttID, request.UpsertTicketTypeRequest{
+			Name:         "New VIP Seated",
+			SeatingType:  entity.SeatingTypeSeated,
+			OnlineQuota:  100,
+			OfflineQuota: &offlineQuota,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.Name != "New VIP Seated" || res.SeatingType != entity.SeatingTypeSeated {
+			t.Fatalf("expected updated name and SEATED, got %+v", res)
+		}
+		if len(res.Inventories) != 2 {
+			t.Fatalf("expected 2 inventories after OFFLINE upsert, got %d", len(res.Inventories))
+		}
+	})
+
+	t.Run("rejects quota reductions below sold+reserved or seat count and blocks seatingType mutation", func(t *testing.T) {
+		uc, ticketRepo, eventRepo, _ := setupTicketUsecase()
+		eventID := uuid.New()
+		eventRepo.SeedEvent(&entity.Event{
+			ID:            eventID,
+			OrganizerID:   leadID,
+			Name:          "Concert",
+			Status:        entity.EventStatusPublished,
+			InventoryMode: entity.InventoryModeDualChannel,
+		})
+		ttID := uuid.New()
+		ticketRepo.SeedTicketType(&entity.TicketType{
+			ID:          ttID,
+			EventID:     eventID,
+			Name:        "VIP",
+			SeatingType: entity.SeatingTypeSeated,
+		})
+		ticketRepo.SeedInventory(&entity.Inventory{
+			TicketTypeID: ttID,
+			Channel:      entity.InventoryChannelOnline,
+			Quota:        50,
+			Sold:         10,
+			Reserved:     5,
+		})
+		ticketRepo.SeedInventory(&entity.Inventory{
+			TicketTypeID: ttID,
+			Channel:      entity.InventoryChannelOffline,
+			Quota:        30,
+			Sold:         8,
+			Reserved:     2,
+		})
+		// Seed 20 seats so seatCount (20) > online sold+reserved (15)
+		for i := 1; i <= 20; i++ {
+			ticketRepo.SeedSeat(&entity.Seat{
+				TicketTypeID: ttID,
+				RowLabel:     "A",
+				SeatNumber:   i,
+				Status:       entity.SeatStatusAvailable,
+			})
+		}
+
+		// Reject seatingType change when seats/sales exist
+		_, err := uc.UpdateTicketType(ctx, leadID, eventID, ttID, request.UpsertTicketTypeRequest{
+			Name:        "VIP",
+			SeatingType: entity.SeatingTypeArea,
+			OnlineQuota: 50,
+		})
+		assertAppErrorCode(t, err, http.StatusUnprocessableEntity)
+
+		// Reject onlineQuota < seatCount (19 < 20)
+		_, err = uc.UpdateTicketType(ctx, leadID, eventID, ttID, request.UpsertTicketTypeRequest{
+			Name:        "VIP",
+			SeatingType: entity.SeatingTypeSeated,
+			OnlineQuota: 19,
+		})
+		assertAppErrorCode(t, err, http.StatusUnprocessableEntity)
+
+		// Reject offlineQuota < offline sold+reserved (9 < 10)
+		badOffline := 9
+		_, err = uc.UpdateTicketType(ctx, leadID, eventID, ttID, request.UpsertTicketTypeRequest{
+			Name:         "VIP",
+			SeatingType:  entity.SeatingTypeSeated,
+			OnlineQuota:  50,
+			OfflineQuota: &badOffline,
+		})
+		assertAppErrorCode(t, err, http.StatusUnprocessableEntity)
+	})
+
+	t.Run("rejects onlineQuota < online sold+reserved on AREA ticket type", func(t *testing.T) {
+		uc, ticketRepo, eventRepo, _ := setupTicketUsecase()
+		eventID := uuid.New()
+		eventRepo.SeedEvent(&entity.Event{
+			ID:            eventID,
+			OrganizerID:   leadID,
+			Name:          "Concert",
+			Status:        entity.EventStatusPublished,
+			InventoryMode: entity.InventoryModeOnlineOnly,
+		})
+		ttID := uuid.New()
+		ticketRepo.SeedTicketType(&entity.TicketType{
+			ID:          ttID,
+			EventID:     eventID,
+			Name:        "GA",
+			SeatingType: entity.SeatingTypeArea,
+		})
+		ticketRepo.SeedInventory(&entity.Inventory{
+			TicketTypeID: ttID,
+			Channel:      entity.InventoryChannelOnline,
+			Quota:        50,
+			Sold:         25,
+			Reserved:     5,
+		})
+
+		_, err := uc.UpdateTicketType(ctx, leadID, eventID, ttID, request.UpsertTicketTypeRequest{
+			Name:        "GA",
+			SeatingType: entity.SeatingTypeArea,
+			OnlineQuota: 29,
+		})
+		assertAppErrorCode(t, err, http.StatusUnprocessableEntity)
+	})
+
+	t.Run("rejects cross-event or unknown ticketType with 404", func(t *testing.T) {
+		uc, ticketRepo, eventRepo, _ := setupTicketUsecase()
+		eventA := uuid.New()
+		eventB := uuid.New()
+		eventRepo.SeedEvent(&entity.Event{ID: eventA, OrganizerID: leadID, Status: entity.EventStatusDraft, InventoryMode: entity.InventoryModeOnlineOnly})
+		eventRepo.SeedEvent(&entity.Event{ID: eventB, OrganizerID: leadID, Status: entity.EventStatusDraft, InventoryMode: entity.InventoryModeOnlineOnly})
+
+		ttB := uuid.New()
+		ticketRepo.SeedTicketType(&entity.TicketType{ID: ttB, EventID: eventB, Name: "B", SeatingType: entity.SeatingTypeArea})
+
+		_, err := uc.UpdateTicketType(ctx, leadID, eventA, ttB, request.UpsertTicketTypeRequest{
+			Name:        "Hijack",
+			OnlineQuota: 10,
+		})
+		assertAppErrorCode(t, err, http.StatusNotFound)
+	})
+}
