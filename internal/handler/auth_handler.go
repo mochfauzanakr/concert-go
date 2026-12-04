@@ -6,7 +6,6 @@ import (
 
 	"concert-go/internal/config"
 	"concert-go/internal/domain/payload/request"
-	"concert-go/internal/middleware"
 	"concert-go/internal/usecase"
 	"concert-go/internal/util"
 
@@ -223,9 +222,8 @@ func (h *AuthHandler) ResetPassword(c *gin.Context) {
 }
 
 func (h *AuthHandler) ChangePassword(c *gin.Context) {
-	session, ok := middleware.GetUserSession(c)
+	session, ok := requireSession(c)
 	if !ok {
-		util.RespondUnauthorized(c, "Unauthorized")
 		return
 	}
 
@@ -244,9 +242,8 @@ func (h *AuthHandler) ChangePassword(c *gin.Context) {
 }
 
 func (h *AuthHandler) Me(c *gin.Context) {
-	session, ok := middleware.GetUserSession(c)
+	session, ok := requireSession(c)
 	if !ok {
-		util.RespondUnauthorized(c, "Unauthorized")
 		return
 	}
 

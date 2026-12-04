@@ -5,12 +5,10 @@ import (
 	"strings"
 
 	"concert-go/internal/domain/payload/request"
-	"concert-go/internal/middleware"
 	"concert-go/internal/usecase"
 	"concert-go/internal/util"
 
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 )
 
 type OrganizerHandler struct {
@@ -22,9 +20,8 @@ func NewOrganizerHandler(organizerUsecase *usecase.OrganizerUsecase) *OrganizerH
 }
 
 func (h *OrganizerHandler) GetProfile(c *gin.Context) {
-	session, ok := middleware.GetUserSession(c)
-	if !ok || session == nil {
-		util.RespondUnauthorized(c, "Unauthorized")
+	session, ok := requireSession(c)
+	if !ok {
 		return
 	}
 
@@ -38,10 +35,8 @@ func (h *OrganizerHandler) GetProfile(c *gin.Context) {
 }
 
 func (h *OrganizerHandler) GetPublicProfile(c *gin.Context) {
-	idStr := c.Param("id")
-	id, err := uuid.Parse(idStr)
-	if err != nil {
-		util.RespondBadRequest(c, "Invalid organizer ID format", err.Error())
+	id, ok := parseUUIDParam(c, "id", "organizer ID")
+	if !ok {
 		return
 	}
 
@@ -55,9 +50,8 @@ func (h *OrganizerHandler) GetPublicProfile(c *gin.Context) {
 }
 
 func (h *OrganizerHandler) UpsertProfile(c *gin.Context) {
-	session, ok := middleware.GetUserSession(c)
-	if !ok || session == nil {
-		util.RespondUnauthorized(c, "Unauthorized")
+	session, ok := requireSession(c)
+	if !ok {
 		return
 	}
 
@@ -91,9 +85,8 @@ func (h *OrganizerHandler) UpsertProfile(c *gin.Context) {
 }
 
 func (h *OrganizerHandler) GetStaffList(c *gin.Context) {
-	session, ok := middleware.GetUserSession(c)
-	if !ok || session == nil {
-		util.RespondUnauthorized(c, "Unauthorized")
+	session, ok := requireSession(c)
+	if !ok {
 		return
 	}
 
@@ -112,16 +105,13 @@ func (h *OrganizerHandler) GetStaffList(c *gin.Context) {
 }
 
 func (h *OrganizerHandler) UpdateStaffStatus(c *gin.Context) {
-	session, ok := middleware.GetUserSession(c)
-	if !ok || session == nil {
-		util.RespondUnauthorized(c, "Unauthorized")
+	session, ok := requireSession(c)
+	if !ok {
 		return
 	}
 
-	idStr := c.Param("id")
-	staffID, err := uuid.Parse(idStr)
-	if err != nil {
-		util.RespondBadRequest(c, "Invalid staff ID format", err.Error())
+	staffID, ok := parseUUIDParam(c, "id", "staff ID")
+	if !ok {
 		return
 	}
 
@@ -172,16 +162,13 @@ func (h *OrganizerHandler) GetApplications(c *gin.Context) {
 }
 
 func (h *OrganizerHandler) ReviewApplication(c *gin.Context) {
-	session, ok := middleware.GetUserSession(c)
-	if !ok || session == nil {
-		util.RespondUnauthorized(c, "Unauthorized")
+	session, ok := requireSession(c)
+	if !ok {
 		return
 	}
 
-	idStr := c.Param("id")
-	appID, err := uuid.Parse(idStr)
-	if err != nil {
-		util.RespondBadRequest(c, "Invalid application ID format", err.Error())
+	appID, ok := parseUUIDParam(c, "id", "application ID")
+	if !ok {
 		return
 	}
 

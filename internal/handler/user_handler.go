@@ -6,12 +6,10 @@ import (
 	"strings"
 
 	"concert-go/internal/domain/payload/request"
-	"concert-go/internal/middleware"
 	"concert-go/internal/usecase"
 	"concert-go/internal/util"
 
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 )
 
 type UserHandler struct {
@@ -23,9 +21,8 @@ func NewUserHandler(userUsecase *usecase.UserUsecase) *UserHandler {
 }
 
 func (h *UserHandler) InviteUser(c *gin.Context) {
-	session, ok := middleware.GetUserSession(c)
-	if !ok || session == nil {
-		util.RespondUnauthorized(c, "Unauthorized")
+	session, ok := requireSession(c)
+	if !ok {
 		return
 	}
 
@@ -85,10 +82,8 @@ func (h *UserHandler) ValidateInvite(c *gin.Context) {
 }
 
 func (h *UserHandler) GetUserDetail(c *gin.Context) {
-	idStr := c.Param("id")
-	id, err := uuid.Parse(idStr)
-	if err != nil {
-		util.RespondBadRequest(c, "Invalid user ID format", err.Error())
+	id, ok := parseUUIDParam(c, "id", "user ID")
+	if !ok {
 		return
 	}
 
@@ -125,16 +120,13 @@ func (h *UserHandler) GetAllUsers(c *gin.Context) {
 }
 
 func (h *UserHandler) UpdateUserStatus(c *gin.Context) {
-	session, ok := middleware.GetUserSession(c)
-	if !ok || session == nil {
-		util.RespondUnauthorized(c, "Unauthorized")
+	session, ok := requireSession(c)
+	if !ok {
 		return
 	}
 
-	idStr := c.Param("id")
-	targetID, err := uuid.Parse(idStr)
-	if err != nil {
-		util.RespondBadRequest(c, "Invalid user ID format", err.Error())
+	targetID, ok := parseUUIDParam(c, "id", "user ID")
+	if !ok {
 		return
 	}
 
@@ -154,9 +146,8 @@ func (h *UserHandler) UpdateUserStatus(c *gin.Context) {
 }
 
 func (h *UserHandler) UpdateProfile(c *gin.Context) {
-	session, ok := middleware.GetUserSession(c)
-	if !ok || session == nil {
-		util.RespondUnauthorized(c, "Unauthorized")
+	session, ok := requireSession(c)
+	if !ok {
 		return
 	}
 
@@ -186,16 +177,13 @@ func (h *UserHandler) UpdateProfile(c *gin.Context) {
 }
 
 func (h *UserHandler) AdminUpdateUser(c *gin.Context) {
-	session, ok := middleware.GetUserSession(c)
-	if !ok || session == nil {
-		util.RespondUnauthorized(c, "Unauthorized")
+	session, ok := requireSession(c)
+	if !ok {
 		return
 	}
 
-	idStr := c.Param("id")
-	targetID, err := uuid.Parse(idStr)
-	if err != nil {
-		util.RespondBadRequest(c, "Invalid user ID format", err.Error())
+	targetID, ok := parseUUIDParam(c, "id", "user ID")
+	if !ok {
 		return
 	}
 

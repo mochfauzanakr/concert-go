@@ -5,12 +5,10 @@ import (
 	"strings"
 
 	"concert-go/internal/domain/payload/request"
-	"concert-go/internal/middleware"
 	"concert-go/internal/usecase"
 	"concert-go/internal/util"
 
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 )
 
 type EventHandler struct {
@@ -19,15 +17,6 @@ type EventHandler struct {
 
 func NewEventHandler(eventUsecase *usecase.EventUsecase) *EventHandler {
 	return &EventHandler{eventUsecase: eventUsecase}
-}
-
-func parseUUIDParam(c *gin.Context, paramName, label string) (uuid.UUID, bool) {
-	id, err := uuid.Parse(c.Param(paramName))
-	if err != nil {
-		util.RespondBadRequest(c, "Invalid "+label+" format", err.Error())
-		return uuid.Nil, false
-	}
-	return id, true
 }
 
 func parseEventUpsertPayload(c *gin.Context) (request.UpsertEventRequest, *multipart.FileHeader, bool) {
@@ -90,9 +79,8 @@ func (h *EventHandler) GetPublicEventDetail(c *gin.Context) {
 }
 
 func (h *EventHandler) GetOrganizerEvents(c *gin.Context) {
-	session, ok := middleware.GetUserSession(c)
-	if !ok || session == nil {
-		util.RespondUnauthorized(c, "Unauthorized")
+	session, ok := requireSession(c)
+	if !ok {
 		return
 	}
 
@@ -113,9 +101,8 @@ func (h *EventHandler) GetOrganizerEvents(c *gin.Context) {
 }
 
 func (h *EventHandler) CreateEvent(c *gin.Context) {
-	session, ok := middleware.GetUserSession(c)
-	if !ok || session == nil {
-		util.RespondUnauthorized(c, "Unauthorized")
+	session, ok := requireSession(c)
+	if !ok {
 		return
 	}
 
@@ -134,9 +121,8 @@ func (h *EventHandler) CreateEvent(c *gin.Context) {
 }
 
 func (h *EventHandler) UpdateEvent(c *gin.Context) {
-	session, ok := middleware.GetUserSession(c)
-	if !ok || session == nil {
-		util.RespondUnauthorized(c, "Unauthorized")
+	session, ok := requireSession(c)
+	if !ok {
 		return
 	}
 
@@ -160,9 +146,8 @@ func (h *EventHandler) UpdateEvent(c *gin.Context) {
 }
 
 func (h *EventHandler) UpdateEventStatus(c *gin.Context) {
-	session, ok := middleware.GetUserSession(c)
-	if !ok || session == nil {
-		util.RespondUnauthorized(c, "Unauthorized")
+	session, ok := requireSession(c)
+	if !ok {
 		return
 	}
 
@@ -228,9 +213,8 @@ func (h *EventHandler) CreateArtist(c *gin.Context) {
 }
 
 func (h *EventHandler) AddEventArtist(c *gin.Context) {
-	session, ok := middleware.GetUserSession(c)
-	if !ok || session == nil {
-		util.RespondUnauthorized(c, "Unauthorized")
+	session, ok := requireSession(c)
+	if !ok {
 		return
 	}
 
@@ -255,9 +239,8 @@ func (h *EventHandler) AddEventArtist(c *gin.Context) {
 }
 
 func (h *EventHandler) RemoveEventArtist(c *gin.Context) {
-	session, ok := middleware.GetUserSession(c)
-	if !ok || session == nil {
-		util.RespondUnauthorized(c, "Unauthorized")
+	session, ok := requireSession(c)
+	if !ok {
 		return
 	}
 
@@ -279,9 +262,8 @@ func (h *EventHandler) RemoveEventArtist(c *gin.Context) {
 }
 
 func (h *EventHandler) GetEventTeam(c *gin.Context) {
-	session, ok := middleware.GetUserSession(c)
-	if !ok || session == nil {
-		util.RespondUnauthorized(c, "Unauthorized")
+	session, ok := requireSession(c)
+	if !ok {
 		return
 	}
 
@@ -300,9 +282,8 @@ func (h *EventHandler) GetEventTeam(c *gin.Context) {
 }
 
 func (h *EventHandler) AssignEventTeam(c *gin.Context) {
-	session, ok := middleware.GetUserSession(c)
-	if !ok || session == nil {
-		util.RespondUnauthorized(c, "Unauthorized")
+	session, ok := requireSession(c)
+	if !ok {
 		return
 	}
 
@@ -327,9 +308,8 @@ func (h *EventHandler) AssignEventTeam(c *gin.Context) {
 }
 
 func (h *EventHandler) RemoveEventTeam(c *gin.Context) {
-	session, ok := middleware.GetUserSession(c)
-	if !ok || session == nil {
-		util.RespondUnauthorized(c, "Unauthorized")
+	session, ok := requireSession(c)
+	if !ok {
 		return
 	}
 
