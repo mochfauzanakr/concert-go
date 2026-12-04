@@ -511,3 +511,85 @@ func TestUpdateTicketType(t *testing.T) {
 		assertAppErrorCode(t, err, http.StatusNotFound)
 	})
 }
+
+func TestDeleteTicketType(t *testing.T) {
+	ctx := context.Background()
+	leadID := uuid.New()
+	otherOrgID := uuid.New()
+
+	t.Run("cascade deletes ticket type, inventories, pricing phases, and seats", func(t *testing.T) {
+		uc, ticketRepo, eventRepo, _ := setupTicketUsecase()
+		eventID := uuid.New()
+		eventRepo.SeedEvent(&entity.Event{
+			ID:            eventID,
+			OrganizerID:   leadID,
+			Status:        entity.EventStatusDraft,
+			InventoryMode: entity.InventoryModeDualChannel,
+		})
+		ttID := uuid.New()
+		ticketRepo.SeedTicketType(&entity.TicketType{ID: ttID, EventID: eventID, Name: "VIP", SeatingType: entity.SeatingTypeSeated})
+		ticketRepo.SeedInventory(&entity.Inventory{TicketTypeID: ttID, Channel: entity.InventoryChannelOnline, Quota: 50})
+		ticketRepo.SeedInventory(&entity.Inventory{TicketTypeID: ttID, Channel: entity.InventoryChannelOffline, Quota: 20})
+		ticketRepo.SeedPricingPhase(&entity.PricingPhase{TicketTypeID: ttID, Name: "Early Bird", Price: decimal.NewFromInt(100000)})
+		ticketRepo.SeedSeat(&entity.Seat{TicketTypeID: ttID, RowLabel: "A", SeatNumber: 1, Label: "A-1"})
+
+		if err := uc.DeleteTicketType(ctx, leadID, eventID, ttID); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		if found, _ := ticketRepo.FindTicketTypeByID(ctx, ttID); found != nil {
+			t.Fatalf("expected ticket type to be deleted")
+		}
+		if invs, _ := ticketRepo.FindInventoriesByTicketTypeID(ctx, ttID); len(invs) != 0 {
+			t.Fatalf("expected inventories deleted, got %d", len(invs))
+		}
+		if phases, _ := ticketRepo.FindPricingPhasesByTicketTypeIDs(ctx, []uuid.UUID{ttID}); len(phases) != 0 {
+			t.Fatalf("expected pricing phases deleted, got %d", len(phases))
+		}
+		if seats, _ := ticketRepo.CountSeatsByTicketTypeID(ctx, ttID); seats != 0 {
+			t.Fatalf("expected seats deleted, got %d", seats)
+		}
+	})
+
+	t.Run("rejects delete when sold or reserved > 0 with 422", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			sold     int
+			reserved int
+		}{
+			{"sold > 0", 1, 0},
+			{"reserved > 0", 0, 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				uc, ticketRepo, eventRepo, _ := setupTicketUsecase()
+				eventID := uuid.New()
+				eventRepo.SeedEvent(&entity.Event{ID: eventID, OrganizerID: leadID, Status: entity.EventStatusPublished, InventoryMode: entity.InventoryModeDualChannel})
+				ttID := uuid.New()
+				ticketRepo.SeedTicketType(&entity.TicketType{ID: ttID, EventID: eventID, Name: "VIP"})
+				ticketRepo.SeedInventory(&entity.Inventory{TicketTypeID: ttID, Channel: entity.InventoryChannelOffline, Quota: 10, Sold: tc.sold, Reserved: tc.reserved})
+
+				err := uc.DeleteTicketType(ctx, leadID, eventID, ttID)
+				assertAppErrorCode(t, err, http.StatusUnprocessableEntity)
+			})
+		}
+	})
+
+	t.Run("rejects COMPLETED/CANCELLED (422), non-lead organizer (403), and cross-event/missing (404)", func(t *testing.T) {
+		uc, ticketRepo, eventRepo, _ := setupTicketUsecase()
+		completedEvent := uuid.New()
+		eventRepo.SeedEvent(&entity.Event{ID: completedEvent, OrganizerID: leadID, Status: entity.EventStatusCompleted})
+		ttCompleted := uuid.New()
+		ticketRepo.SeedTicketType(&entity.TicketType{ID: ttCompleted, EventID: completedEvent, Name: "VIP"})
+
+		assertAppErrorCode(t, uc.DeleteTicketType(ctx, leadID, completedEvent, ttCompleted), http.StatusUnprocessableEntity)
+
+		draftEvent := uuid.New()
+		eventRepo.SeedEvent(&entity.Event{ID: draftEvent, OrganizerID: leadID, Status: entity.EventStatusDraft})
+		ttDraft := uuid.New()
+		ticketRepo.SeedTicketType(&entity.TicketType{ID: ttDraft, EventID: draftEvent, Name: "GA"})
+
+		assertAppErrorCode(t, uc.DeleteTicketType(ctx, otherOrgID, draftEvent, ttDraft), http.StatusForbidden)
+		assertAppErrorCode(t, uc.DeleteTicketType(ctx, leadID, draftEvent, uuid.New()), http.StatusNotFound)
+		assertAppErrorCode(t, uc.DeleteTicketType(ctx, leadID, draftEvent, ttCompleted), http.StatusNotFound)
+	})
+}

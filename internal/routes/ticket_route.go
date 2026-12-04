@@ -17,5 +17,6 @@ func TicketRoute(api *gin.RouterGroup, ticketHandler *handler.TicketHandler, jwt
 	{
 		protected.POST("", ticketHandler.CreateTicketType)
 		protected.PUT("/:ticketTypeId", ticketHandler.UpdateTicketType)
+		protected.DELETE("/:ticketTypeId", ticketHandler.DeleteTicketType)
 	}
 }

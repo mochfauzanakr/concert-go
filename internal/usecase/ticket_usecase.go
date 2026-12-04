@@ -408,3 +408,46 @@ func (u *TicketUsecase) UpdateTicketType(
 	res := buildTicketTypeResponse(tt, updatedInvs, phases, true, time.Now())
 	return &res, nil
 }
+
+// DeleteTicketType atomically deletes a ticket type and its child seats, pricing phases, and inventories when unsold.
+func (u *TicketUsecase) DeleteTicketType(
+	ctx context.Context,
+	organizerID uuid.UUID,
+	eventID uuid.UUID,
+	ticketTypeID uuid.UUID,
+) error {
+	if _, err := u.requireEditableEventForLead(ctx, organizerID, eventID); err != nil {
+		return err
+	}
+
+	tt, err := u.ticketRepo.FindTicketTypeByID(ctx, ticketTypeID)
+	if err != nil {
+		return err
+	}
+	if tt == nil || tt.EventID != eventID {
+		return exception.NotFound("ticket type not found")
+	}
+
+	inventories, err := u.ticketRepo.FindInventoriesByTicketTypeID(ctx, tt.ID)
+	if err != nil {
+		return err
+	}
+	for _, inv := range inventories {
+		if inv.Sold > 0 || inv.Reserved > 0 {
+			return exception.UnprocessableEntity("cannot delete ticket type with sold or reserved tickets")
+		}
+	}
+
+	return u.tx.WithinTx(ctx, func(txCtx context.Context) error {
+		if err := u.ticketRepo.DeleteSeatsByTicketTypeID(txCtx, tt.ID); err != nil {
+			return err
+		}
+		if err := u.ticketRepo.DeletePricingPhasesByTicketTypeID(txCtx, tt.ID); err != nil {
+			return err
+		}
+		if err := u.ticketRepo.DeleteInventoriesByTicketTypeID(txCtx, tt.ID); err != nil {
+			return err
+		}
+		return u.ticketRepo.DeleteTicketType(txCtx, tt.ID)
+	})
+}

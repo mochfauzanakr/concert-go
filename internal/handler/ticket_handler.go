@@ -94,3 +94,27 @@ func (h *TicketHandler) UpdateTicketType(c *gin.Context) {
 
 	util.RespondOK(c, "Ticket type updated successfully", res, nil)
 }
+
+func (h *TicketHandler) DeleteTicketType(c *gin.Context) {
+	session, ok := requireSession(c)
+	if !ok {
+		return
+	}
+
+	eventID, ok := parseUUIDParam(c, "id", "event ID")
+	if !ok {
+		return
+	}
+
+	ticketTypeID, ok := parseUUIDParam(c, "ticketTypeId", "ticket type ID")
+	if !ok {
+		return
+	}
+
+	if err := h.ticketUsecase.DeleteTicketType(c.Request.Context(), session.UserID, eventID, ticketTypeID); err != nil {
+		util.RespondError(c, err)
+		return
+	}
+
+	util.RespondOK(c, "Ticket type deleted successfully", nil, nil)
+}
