@@ -44,7 +44,7 @@ func SetupRouter(cfg *config.Config) *gin.Engine {
 	authUsecase := usecase.NewAuthUsecase(userRepo, sessionRepo, otpRepo, roleRepo, emailSender, cfg)
 	userUsecase := usecase.NewUserUsecase(userRepo, roleRepo, inviteRepo, sessionRepo, organizerRepo, tx, emailSender, storageService, cfg)
 	organizerUsecase := usecase.NewOrganizerUsecase(organizerRepo, userRepo, inviteRepo, roleRepo, sessionRepo, emailSender, storageService, cfg)
-	eventUsecase := usecase.NewEventUsecase(eventRepo, organizerRepo, userRepo, roleRepo, storageService)
+	eventUsecase := usecase.NewEventUsecase(eventRepo, organizerRepo, userRepo, roleRepo, ticketRepo, tx, storageService)
 	ticketUsecase := usecase.NewTicketUsecase(ticketRepo, eventRepo, roleRepo, tx)
 
 	helloHandler := handler.NewHelloHandler(helloUsecase)

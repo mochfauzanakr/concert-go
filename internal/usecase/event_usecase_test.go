@@ -19,12 +19,19 @@ import (
 )
 
 func setupEventUsecase() (*usecase.EventUsecase, *mock.EventRepositoryMock, repository.OrganizerRepository, repository.UserRepository, repository.RoleRepository) {
+	uc, eventRepo, organizerRepo, userRepo, roleRepo, _ := setupEventUsecaseWithTicketRepo()
+	return uc, eventRepo, organizerRepo, userRepo, roleRepo
+}
+
+func setupEventUsecaseWithTicketRepo() (*usecase.EventUsecase, *mock.EventRepositoryMock, repository.OrganizerRepository, repository.UserRepository, repository.RoleRepository, *mock.TicketRepositoryMock) {
 	eventRepo := mock.NewEventRepositoryMock()
 	organizerRepo := mock.NewOrganizerRepositoryMock()
 	userRepo := mock.NewUserRepositoryMock()
 	roleRepo := mock.NewRoleRepositoryMock()
-	uc := usecase.NewEventUsecase(eventRepo, organizerRepo, userRepo, roleRepo, &mockStorageService{})
-	return uc, eventRepo, organizerRepo, userRepo, roleRepo
+	ticketRepo := mock.NewTicketRepositoryMock()
+	tx := mock.NewTransactorMock()
+	uc := usecase.NewEventUsecase(eventRepo, organizerRepo, userRepo, roleRepo, ticketRepo, tx, &mockStorageService{})
+	return uc, eventRepo, organizerRepo, userRepo, roleRepo, ticketRepo
 }
 
 func TestEventUsecase_GetPublicEvents(t *testing.T) {
@@ -641,6 +648,113 @@ func TestEventUsecase_F44_EventTeam(t *testing.T) {
 		teamAfter, _ := uc.GetEventTeam(ctx, leadID, ev.ID)
 		if len(teamAfter) != 1 {
 			t.Errorf("expected 1 team member remaining, got %d", len(teamAfter))
+		}
+	})
+}
+
+func TestEventUsecase_UpdateEvent_InventoryModeTransition(t *testing.T) {
+	ctx := context.Background()
+	leadID := uuid.New()
+	start := time.Now().Add(48 * time.Hour).UTC().Truncate(time.Second)
+	end := start.Add(4 * time.Hour)
+
+	baseReq := func(mode string) request.UpsertEventRequest {
+		return request.UpsertEventRequest{
+			Name:          "Transition Concert",
+			Description:   "Mode transition check",
+			Category:      "Music",
+			City:          "Jakarta",
+			Location:      "GBK",
+			StartTime:     start.Format(time.RFC3339),
+			EndTime:       end.Format(time.RFC3339),
+			InventoryMode: mode,
+		}
+	}
+
+	t.Run("allows upgrade from ONLINE_ONLY to DUAL_CHANNEL", func(t *testing.T) {
+		uc, eventRepo, _, _, _, _ := setupEventUsecaseWithTicketRepo()
+		evID := uuid.New()
+		eventRepo.SeedEvent(&entity.Event{
+			ID:            evID,
+			OrganizerID:   leadID,
+			Name:          "Transition Concert",
+			Status:        entity.EventStatusDraft,
+			InventoryMode: entity.InventoryModeOnlineOnly,
+		})
+
+		res, err := uc.UpdateEvent(ctx, leadID, evID, baseReq(entity.InventoryModeDualChannel), nil)
+		if err != nil {
+			t.Fatalf("expected upgrade success, got %v", err)
+		}
+		if res.InventoryMode != entity.InventoryModeDualChannel {
+			t.Fatalf("expected DUAL_CHANNEL, got %s", res.InventoryMode)
+		}
+	})
+
+	t.Run("rejects downgrade from DUAL_CHANNEL to ONLINE_ONLY with 422 when offline sold or reserved > 0", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			sold     int
+			reserved int
+		}{
+			{"offline sold > 0", 3, 0},
+			{"offline reserved > 0", 0, 2},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				uc, eventRepo, _, _, _, ticketRepo := setupEventUsecaseWithTicketRepo()
+				evID := uuid.New()
+				eventRepo.SeedEvent(&entity.Event{
+					ID:            evID,
+					OrganizerID:   leadID,
+					Name:          "Transition Concert",
+					Status:        entity.EventStatusPublished,
+					InventoryMode: entity.InventoryModeDualChannel,
+				})
+				ttID := uuid.New()
+				ticketRepo.SeedTicketType(&entity.TicketType{ID: ttID, EventID: evID, Name: "VIP"})
+				ticketRepo.SeedInventory(&entity.Inventory{TicketTypeID: ttID, Channel: entity.InventoryChannelOnline, Quota: 100})
+				ticketRepo.SeedInventory(&entity.Inventory{TicketTypeID: ttID, Channel: entity.InventoryChannelOffline, Quota: 50, Sold: tc.sold, Reserved: tc.reserved})
+
+				_, err := uc.UpdateEvent(ctx, leadID, evID, baseReq(entity.InventoryModeOnlineOnly), nil)
+				var appErr *exception.AppException
+				if !errors.As(err, &appErr) || appErr.Code != 422 {
+					t.Fatalf("expected 422 AppException, got %v", err)
+				}
+
+				storedEv, _ := eventRepo.FindByID(ctx, evID)
+				if storedEv.InventoryMode != entity.InventoryModeDualChannel {
+					t.Fatalf("expected event inventoryMode to remain DUAL_CHANNEL, got %s", storedEv.InventoryMode)
+				}
+			})
+		}
+	})
+
+	t.Run("allows downgrade from DUAL_CHANNEL to ONLINE_ONLY when zero offline sales and deletes OFFLINE rows", func(t *testing.T) {
+		uc, eventRepo, _, _, _, ticketRepo := setupEventUsecaseWithTicketRepo()
+		evID := uuid.New()
+		eventRepo.SeedEvent(&entity.Event{
+			ID:            evID,
+			OrganizerID:   leadID,
+			Name:          "Transition Concert",
+			Status:        entity.EventStatusDraft,
+			InventoryMode: entity.InventoryModeDualChannel,
+		})
+		ttID := uuid.New()
+		ticketRepo.SeedTicketType(&entity.TicketType{ID: ttID, EventID: evID, Name: "VIP"})
+		ticketRepo.SeedInventory(&entity.Inventory{TicketTypeID: ttID, Channel: entity.InventoryChannelOnline, Quota: 100, Sold: 5})
+		ticketRepo.SeedInventory(&entity.Inventory{TicketTypeID: ttID, Channel: entity.InventoryChannelOffline, Quota: 50, Sold: 0, Reserved: 0})
+
+		res, err := uc.UpdateEvent(ctx, leadID, evID, baseReq(entity.InventoryModeOnlineOnly), nil)
+		if err != nil {
+			t.Fatalf("expected downgrade success, got %v", err)
+		}
+		if res.InventoryMode != entity.InventoryModeOnlineOnly {
+			t.Fatalf("expected ONLINE_ONLY, got %s", res.InventoryMode)
+		}
+
+		invs, _ := ticketRepo.FindInventoriesByTicketTypeID(ctx, ttID)
+		if len(invs) != 1 || invs[0].Channel != entity.InventoryChannelOnline {
+			t.Fatalf("expected only ONLINE inventory preserved after downgrade cleanup, got %+v", invs)
 		}
 	})
 }
