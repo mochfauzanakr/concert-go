@@ -31,6 +31,10 @@ func main() {
 			&entity.EventOrganizer{},
 			&entity.Artist{},
 			&entity.EventArtist{},
+			&entity.TicketType{},
+			&entity.PricingPhase{},
+			&entity.Inventory{},
+			&entity.Seat{},
 		)
 		if err != nil {
 			log.Fatalf("Migration failed: %v", err)
