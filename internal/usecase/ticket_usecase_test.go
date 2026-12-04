@@ -1,0 +1,202 @@
+package usecase
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"testing"
+	"time"
+
+	"concert-go/internal/domain/entity"
+	"concert-go/internal/domain/model"
+	"concert-go/internal/exception"
+	"concert-go/internal/repository"
+	"concert-go/internal/repository/mock"
+
+	"github.com/google/uuid"
+	"github.com/shopspring/decimal"
+)
+
+func setupTicketUsecase() (
+	*TicketUsecase,
+	*mock.TicketRepositoryMock,
+	*mock.EventRepositoryMock,
+	repository.RoleRepository,
+) {
+	ticketRepo := mock.NewTicketRepositoryMock()
+	eventRepo := mock.NewEventRepositoryMock()
+	roleRepo := mock.NewRoleRepositoryMock()
+	tx := mock.NewTransactorMock()
+	uc := NewTicketUsecase(ticketRepo, eventRepo, roleRepo, tx)
+	return uc, ticketRepo, eventRepo, roleRepo
+}
+
+func assertAppErrorCode(t *testing.T, err error, wantStatus int) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("expected error with status %d, got nil", wantStatus)
+	}
+	var appErr *exception.AppException
+	if !errors.As(err, &appErr) {
+		t.Fatalf("expected *exception.AppException, got %T (%v)", err, err)
+	}
+	if appErr.Code != wantStatus {
+		t.Fatalf("expected status %d, got %d (%s)", wantStatus, appErr.Code, appErr.Message)
+	}
+}
+
+func TestGetEventTicketTypes(t *testing.T) {
+	ctx := context.Background()
+	leadID := uuid.New()
+	coOrgID := uuid.New()
+	adminID := uuid.New()
+	regularUserID := uuid.New()
+
+	seedData := func(status string) (*TicketUsecase, uuid.UUID) {
+		uc, ticketRepo, eventRepo, _ := setupTicketUsecase()
+		eventID := uuid.New()
+		eventRepo.SeedEvent(&entity.Event{
+			ID:            eventID,
+			OrganizerID:   leadID,
+			Name:          "Concert Test",
+			Description:   "Desc",
+			Category:      "Music",
+			City:          "Jakarta",
+			Location:      "GBK",
+			StartTime:     time.Now().Add(48 * time.Hour),
+			EndTime:       time.Now().Add(52 * time.Hour),
+			Status:        status,
+			InventoryMode: entity.InventoryModeDualChannel,
+		})
+		eventRepo.SeedCoOrganizer(eventID, &repository.EventCoOrganizer{
+			UserID:  coOrgID,
+			Name:    "Co Org",
+			OrgName: "Co Org Inc",
+		})
+
+		ttID := uuid.New()
+		ticketRepo.SeedTicketType(&entity.TicketType{
+			ID:          ttID,
+			EventID:     eventID,
+			Name:        "VIP",
+			SeatingType: entity.SeatingTypeSeated,
+		})
+		ticketRepo.SeedInventory(&entity.Inventory{
+			TicketTypeID: ttID,
+			Channel:      entity.InventoryChannelOnline,
+			Quota:        100,
+			Sold:         10,
+			Reserved:     5,
+		})
+		ticketRepo.SeedInventory(&entity.Inventory{
+			TicketTypeID: ttID,
+			Channel:      entity.InventoryChannelOffline,
+			Quota:        50,
+			Sold:         2,
+			Reserved:     1,
+		})
+
+		now := time.Now()
+		// Expired phase
+		ticketRepo.SeedPricingPhase(&entity.PricingPhase{
+			TicketTypeID: ttID,
+			Name:         "Early Bird",
+			Price:        decimal.NewFromInt(500000),
+			StartAt:      now.Add(-48 * time.Hour),
+			EndAt:        now.Add(-24 * time.Hour),
+		})
+		// Active phase
+		ticketRepo.SeedPricingPhase(&entity.PricingPhase{
+			TicketTypeID: ttID,
+			Name:         "Presale 1",
+			Price:        decimal.NewFromInt(750000),
+			StartAt:      now.Add(-12 * time.Hour),
+			EndAt:        now.Add(12 * time.Hour),
+		})
+		// Upcoming phase
+		ticketRepo.SeedPricingPhase(&entity.PricingPhase{
+			TicketTypeID: ttID,
+			Name:         "Normal",
+			Price:        decimal.NewFromInt(1000000),
+			StartAt:      now.Add(24 * time.Hour),
+			EndAt:        now.Add(48 * time.Hour),
+		})
+		return uc, eventID
+	}
+
+	adminRoleID := 2 // ADMIN in mock RoleRepository
+	userRoleID := 4  // USER in mock RoleRepository
+
+	t.Run("public viewer on PUBLISHED sees availableCount and non-expired phases only", func(t *testing.T) {
+		uc, eventID := seedData(entity.EventStatusPublished)
+		res, err := uc.GetEventTicketTypes(ctx, eventID, nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(res) != 1 {
+			t.Fatalf("expected 1 ticket type, got %d", len(res))
+		}
+		if res[0].AvailableCount != 85 {
+			t.Fatalf("expected availableCount 85, got %d", res[0].AvailableCount)
+		}
+		if res[0].Inventories != nil {
+			t.Fatalf("expected inventories to be nil for public viewer, got %+v", res[0].Inventories)
+		}
+		if len(res[0].PricingPhases) != 2 {
+			t.Fatalf("expected 2 non-expired pricing phases, got %d", len(res[0].PricingPhases))
+		}
+		if !res[0].PricingPhases[0].IsActive || res[0].PricingPhases[0].Name != "Presale 1" {
+			t.Fatalf("expected Presale 1 to be active, got %+v", res[0].PricingPhases[0])
+		}
+		if res[0].PricingPhases[1].IsActive || res[0].PricingPhases[1].Name != "Normal" {
+			t.Fatalf("expected Normal to be inactive upcoming, got %+v", res[0].PricingPhases[1])
+		}
+	})
+
+	t.Run("public viewer and unrelated user on DRAFT get 404", func(t *testing.T) {
+		uc, eventID := seedData(entity.EventStatusDraft)
+		_, err := uc.GetEventTicketTypes(ctx, eventID, nil)
+		assertAppErrorCode(t, err, http.StatusNotFound)
+
+		_, err = uc.GetEventTicketTypes(ctx, eventID, &model.UserSession{UserID: regularUserID, RoleID: &userRoleID})
+		assertAppErrorCode(t, err, http.StatusNotFound)
+	})
+
+	t.Run("unrelated user on PUBLISHED gets public view", func(t *testing.T) {
+		uc, eventID := seedData(entity.EventStatusPublished)
+		res, err := uc.GetEventTicketTypes(ctx, eventID, &model.UserSession{UserID: regularUserID, RoleID: &userRoleID})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res[0].Inventories != nil || len(res[0].PricingPhases) != 2 {
+			t.Fatalf("expected public filtering for unrelated user, got %+v", res[0])
+		}
+	})
+
+	t.Run("privileged viewers on DRAFT see full inventories and all phases", func(t *testing.T) {
+		uc, eventID := seedData(entity.EventStatusDraft)
+		viewers := []struct {
+			name    string
+			session *model.UserSession
+		}{
+			{"Lead Organizer", &model.UserSession{UserID: leadID}},
+			{"Co-Organizer", &model.UserSession{UserID: coOrgID}},
+			{"Admin", &model.UserSession{UserID: adminID, RoleID: &adminRoleID}},
+		}
+
+		for _, v := range viewers {
+			t.Run(v.name, func(t *testing.T) {
+				res, err := uc.GetEventTicketTypes(ctx, eventID, v.session)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if len(res[0].Inventories) != 2 {
+					t.Fatalf("expected 2 inventories (ONLINE+OFFLINE), got %d", len(res[0].Inventories))
+				}
+				if len(res[0].PricingPhases) != 3 {
+					t.Fatalf("expected all 3 phases including expired, got %d", len(res[0].PricingPhases))
+				}
+			})
+		}
+	})
+}
