@@ -9,6 +9,7 @@ import (
 
 	"concert-go/internal/domain/entity"
 	"concert-go/internal/domain/model"
+	"concert-go/internal/domain/payload/request"
 	"concert-go/internal/exception"
 	"concert-go/internal/repository"
 	"concert-go/internal/repository/mock"
@@ -197,6 +198,152 @@ func TestGetEventTicketTypes(t *testing.T) {
 					t.Fatalf("expected all 3 phases including expired, got %d", len(res[0].PricingPhases))
 				}
 			})
+		}
+	})
+}
+
+func TestCreateTicketType(t *testing.T) {
+	ctx := context.Background()
+	leadID := uuid.New()
+	otherOrgID := uuid.New()
+
+	seedEvent := func(eventRepo *mock.EventRepositoryMock, status, mode string) uuid.UUID {
+		eventID := uuid.New()
+		eventRepo.SeedEvent(&entity.Event{
+			ID:            eventID,
+			OrganizerID:   leadID,
+			Name:          "Concert Test",
+			Status:        status,
+			InventoryMode: mode,
+		})
+		return eventID
+	}
+
+	t.Run("success on ONLINE_ONLY defaults seatingType to AREA", func(t *testing.T) {
+		uc, ticketRepo, eventRepo, _ := setupTicketUsecase()
+		eventID := seedEvent(eventRepo, entity.EventStatusDraft, entity.InventoryModeOnlineOnly)
+
+		res, err := uc.CreateTicketType(ctx, leadID, eventID, request.UpsertTicketTypeRequest{
+			Name:        "Festival GA",
+			OnlineQuota: 200,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.SeatingType != entity.SeatingTypeArea {
+			t.Fatalf("expected default seatingType AREA, got %s", res.SeatingType)
+		}
+		if res.AvailableCount != 200 {
+			t.Fatalf("expected availableCount 200, got %d", res.AvailableCount)
+		}
+		if len(res.Inventories) != 1 || res.Inventories[0].Channel != entity.InventoryChannelOnline {
+			t.Fatalf("expected 1 ONLINE inventory, got %+v", res.Inventories)
+		}
+		storedInvs, _ := ticketRepo.FindInventoriesByTicketTypeID(ctx, res.ID)
+		if len(storedInvs) != 1 {
+			t.Fatalf("expected 1 persisted inventory, got %d", len(storedInvs))
+		}
+	})
+
+	t.Run("success on DUAL_CHANNEL creates ONLINE and OFFLINE inventories", func(t *testing.T) {
+		uc, _, eventRepo, _ := setupTicketUsecase()
+		eventID := seedEvent(eventRepo, entity.EventStatusPublished, entity.InventoryModeDualChannel)
+
+		offlineQuota := 75
+		res, err := uc.CreateTicketType(ctx, leadID, eventID, request.UpsertTicketTypeRequest{
+			Name:         "VIP Seated",
+			SeatingType:  "seated",
+			OnlineQuota:  125,
+			OfflineQuota: &offlineQuota,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.SeatingType != entity.SeatingTypeSeated {
+			t.Fatalf("expected SEATED, got %s", res.SeatingType)
+		}
+		if len(res.Inventories) != 2 {
+			t.Fatalf("expected 2 inventories, got %d", len(res.Inventories))
+		}
+
+		// When offlineQuota is omitted on DUAL_CHANNEL, defaults OFFLINE quota to 0
+		resZero, err := uc.CreateTicketType(ctx, leadID, eventID, request.UpsertTicketTypeRequest{
+			Name:        "CAT 2",
+			OnlineQuota: 50,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(resZero.Inventories) != 2 {
+			t.Fatalf("expected 2 inventories even when offlineQuota omitted, got %d", len(resZero.Inventories))
+		}
+	})
+
+	t.Run("rejects offlineQuota > 0 on ONLINE_ONLY with 400", func(t *testing.T) {
+		uc, _, eventRepo, _ := setupTicketUsecase()
+		eventID := seedEvent(eventRepo, entity.EventStatusDraft, entity.InventoryModeOnlineOnly)
+
+		offlineQuota := 10
+		_, err := uc.CreateTicketType(ctx, leadID, eventID, request.UpsertTicketTypeRequest{
+			Name:         "VIP",
+			OnlineQuota:  100,
+			OfflineQuota: &offlineQuota,
+		})
+		assertAppErrorCode(t, err, http.StatusBadRequest)
+	})
+
+	t.Run("rejects invalid quotas and seatingType with 400", func(t *testing.T) {
+		uc, _, eventRepo, _ := setupTicketUsecase()
+		eventID := seedEvent(eventRepo, entity.EventStatusDraft, entity.InventoryModeDualChannel)
+
+		_, err := uc.CreateTicketType(ctx, leadID, eventID, request.UpsertTicketTypeRequest{
+			Name:        "VIP",
+			OnlineQuota: 0,
+		})
+		assertAppErrorCode(t, err, http.StatusBadRequest)
+
+		neg := -5
+		_, err = uc.CreateTicketType(ctx, leadID, eventID, request.UpsertTicketTypeRequest{
+			Name:         "VIP",
+			OnlineQuota:  10,
+			OfflineQuota: &neg,
+		})
+		assertAppErrorCode(t, err, http.StatusBadRequest)
+
+		_, err = uc.CreateTicketType(ctx, leadID, eventID, request.UpsertTicketTypeRequest{
+			Name:        "VIP",
+			SeatingType: "STANDING_INVALID",
+			OnlineQuota: 10,
+		})
+		assertAppErrorCode(t, err, http.StatusBadRequest)
+	})
+
+	t.Run("rejects non-lead organizer with 403 and missing event with 404", func(t *testing.T) {
+		uc, _, eventRepo, _ := setupTicketUsecase()
+		eventID := seedEvent(eventRepo, entity.EventStatusDraft, entity.InventoryModeOnlineOnly)
+
+		_, err := uc.CreateTicketType(ctx, otherOrgID, eventID, request.UpsertTicketTypeRequest{
+			Name:        "VIP",
+			OnlineQuota: 10,
+		})
+		assertAppErrorCode(t, err, http.StatusForbidden)
+
+		_, err = uc.CreateTicketType(ctx, leadID, uuid.New(), request.UpsertTicketTypeRequest{
+			Name:        "VIP",
+			OnlineQuota: 10,
+		})
+		assertAppErrorCode(t, err, http.StatusNotFound)
+	})
+
+	t.Run("rejects COMPLETED and CANCELLED events with 422", func(t *testing.T) {
+		uc, _, eventRepo, _ := setupTicketUsecase()
+		for _, status := range []string{entity.EventStatusCompleted, entity.EventStatusCancelled} {
+			eventID := seedEvent(eventRepo, status, entity.InventoryModeOnlineOnly)
+			_, err := uc.CreateTicketType(ctx, leadID, eventID, request.UpsertTicketTypeRequest{
+				Name:        "VIP",
+				OnlineQuota: 10,
+			})
+			assertAppErrorCode(t, err, http.StatusUnprocessableEntity)
 		}
 	})
 }

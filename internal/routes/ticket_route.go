@@ -9,6 +9,12 @@ import (
 )
 
 // TicketRoute registers ticket type and inventory endpoints under /api/events/:id.
-func TicketRoute(api *gin.RouterGroup, ticketHandler *handler.TicketHandler, jwtSecret string, _ repository.RoleRepository) {
+func TicketRoute(api *gin.RouterGroup, ticketHandler *handler.TicketHandler, jwtSecret string, roleRepo repository.RoleRepository) {
 	api.GET("/events/:id/ticket-types", middleware.OptionalAuthMiddleware(jwtSecret), ticketHandler.GetEventTicketTypes)
+
+	protected := api.Group("/events/:id/ticket-types")
+	protected.Use(middleware.AuthMiddleware(jwtSecret), middleware.RequireRole(roleRepo, "ORGANIZER"))
+	{
+		protected.POST("", ticketHandler.CreateTicketType)
+	}
 }

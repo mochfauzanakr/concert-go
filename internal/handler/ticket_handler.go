@@ -2,6 +2,7 @@ package handler
 
 import (
 	"concert-go/internal/domain/model"
+	"concert-go/internal/domain/payload/request"
 	"concert-go/internal/middleware"
 	"concert-go/internal/usecase"
 	"concert-go/internal/util"
@@ -35,4 +36,30 @@ func (h *TicketHandler) GetEventTicketTypes(c *gin.Context) {
 	}
 
 	util.RespondOK(c, "Ticket types fetched successfully", res, nil)
+}
+
+func (h *TicketHandler) CreateTicketType(c *gin.Context) {
+	session, ok := requireSession(c)
+	if !ok {
+		return
+	}
+
+	eventID, ok := parseUUIDParam(c, "id", "event ID")
+	if !ok {
+		return
+	}
+
+	var req request.UpsertTicketTypeRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		util.RespondBadRequest(c, "Invalid input payload", err.Error())
+		return
+	}
+
+	res, err := h.ticketUsecase.CreateTicketType(c.Request.Context(), session.UserID, eventID, req)
+	if err != nil {
+		util.RespondError(c, err)
+		return
+	}
+
+	util.RespondCreated(c, "Ticket type created successfully", res)
 }

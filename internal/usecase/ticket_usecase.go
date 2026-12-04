@@ -2,10 +2,12 @@ package usecase
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"concert-go/internal/domain/entity"
 	"concert-go/internal/domain/model"
+	"concert-go/internal/domain/payload/request"
 	"concert-go/internal/domain/payload/response"
 	"concert-go/internal/exception"
 	"concert-go/internal/repository"
@@ -178,4 +180,137 @@ func buildTicketTypeResponse(
 		CreatedAt:      tt.CreatedAt,
 		UpdatedAt:      tt.UpdatedAt,
 	}
+}
+
+type parsedTicketTypeInput struct {
+	name         string
+	description  *string
+	seatingType  string
+	onlineQuota  int
+	offlineQuota *int
+}
+
+func validateTicketTypeInput(req request.UpsertTicketTypeRequest) (*parsedTicketTypeInput, error) {
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		return nil, exception.BadRequest("ticket type name is required")
+	}
+	if len(name) > 100 {
+		return nil, exception.BadRequest("ticket type name cannot exceed 100 characters")
+	}
+
+	var desc *string
+	if req.Description != nil {
+		trimmed := strings.TrimSpace(*req.Description)
+		if trimmed != "" {
+			desc = &trimmed
+		}
+	}
+
+	seatingType := strings.ToUpper(strings.TrimSpace(req.SeatingType))
+	if seatingType == "" {
+		seatingType = entity.SeatingTypeArea
+	}
+	if seatingType != entity.SeatingTypeArea && seatingType != entity.SeatingTypeSeated {
+		return nil, exception.BadRequest("seatingType must be AREA or SEATED")
+	}
+
+	if req.OnlineQuota <= 0 {
+		return nil, exception.BadRequest("onlineQuota must be greater than 0")
+	}
+	if req.OfflineQuota != nil && *req.OfflineQuota < 0 {
+		return nil, exception.BadRequest("offlineQuota cannot be negative")
+	}
+
+	return &parsedTicketTypeInput{
+		name:         name,
+		description:  desc,
+		seatingType:  seatingType,
+		onlineQuota:  req.OnlineQuota,
+		offlineQuota: req.OfflineQuota,
+	}, nil
+}
+
+func (u *TicketUsecase) requireEditableEventForLead(ctx context.Context, organizerID, eventID uuid.UUID) (*entity.Event, error) {
+	ev, err := u.eventRepo.FindByID(ctx, eventID)
+	if err != nil {
+		return nil, err
+	}
+	if ev == nil {
+		return nil, exception.NotFound("event not found")
+	}
+	if ev.OrganizerID != organizerID {
+		return nil, exception.Forbidden("only the lead organizer can manage ticket types for this event")
+	}
+	if ev.Status == entity.EventStatusCompleted || ev.Status == entity.EventStatusCancelled {
+		return nil, exception.UnprocessableEntity("cannot modify ticket types for a completed or cancelled event")
+	}
+	return ev, nil
+}
+
+// CreateTicketType creates a new ticket type and initializes its channel-based inventory records atomically.
+func (u *TicketUsecase) CreateTicketType(
+	ctx context.Context,
+	organizerID uuid.UUID,
+	eventID uuid.UUID,
+	req request.UpsertTicketTypeRequest,
+) (*response.TicketTypeResponse, error) {
+	ev, err := u.requireEditableEventForLead(ctx, organizerID, eventID)
+	if err != nil {
+		return nil, err
+	}
+
+	parsed, err := validateTicketTypeInput(req)
+	if err != nil {
+		return nil, err
+	}
+
+	offlineQuota := 0
+	if parsed.offlineQuota != nil {
+		offlineQuota = *parsed.offlineQuota
+	}
+	if ev.InventoryMode == entity.InventoryModeOnlineOnly && offlineQuota > 0 {
+		return nil, exception.BadRequest("offlineQuota is not allowed for ONLINE_ONLY events")
+	}
+
+	tt := &entity.TicketType{
+		ID:          uuid.New(),
+		EventID:     eventID,
+		Name:        parsed.name,
+		Description: parsed.description,
+		SeatingType: parsed.seatingType,
+	}
+	inventories := []*entity.Inventory{
+		{
+			ID:           uuid.New(),
+			TicketTypeID: tt.ID,
+			Channel:      entity.InventoryChannelOnline,
+			Quota:        parsed.onlineQuota,
+		},
+	}
+	if ev.InventoryMode == entity.InventoryModeDualChannel {
+		inventories = append(inventories, &entity.Inventory{
+			ID:           uuid.New(),
+			TicketTypeID: tt.ID,
+			Channel:      entity.InventoryChannelOffline,
+			Quota:        offlineQuota,
+		})
+	}
+
+	if err := u.tx.WithinTx(ctx, func(txCtx context.Context) error {
+		if err := u.ticketRepo.CreateTicketType(txCtx, tt); err != nil {
+			return err
+		}
+		for _, inv := range inventories {
+			if err := u.ticketRepo.CreateInventory(txCtx, inv); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	res := buildTicketTypeResponse(tt, inventories, nil, true, time.Now())
+	return &res, nil
 }
