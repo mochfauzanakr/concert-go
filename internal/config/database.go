@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"time"
 
 	_ "github.com/lib/pq"
 	"github.com/redis/go-redis/v9"
@@ -36,6 +37,11 @@ func InitDatabase(cfg *Config) {
 	if err != nil {
 		log.Fatalf("Failed to extract sql.DB: %v", err)
 	}
+
+	SqlDB.SetMaxOpenConns(25)
+	SqlDB.SetMaxIdleConns(10)
+	SqlDB.SetConnMaxLifetime(5 * time.Minute)
+	SqlDB.SetConnMaxIdleTime(2 * time.Minute)
 
 	if err = SqlDB.Ping(); err != nil {
 		log.Fatalf("Database ping failed: %v", err)
