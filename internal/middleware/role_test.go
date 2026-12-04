@@ -6,8 +6,10 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"concert-go/internal/domain/entity"
 	"concert-go/internal/domain/model"
 	"concert-go/internal/middleware"
+	"concert-go/internal/repository"
 	"concert-go/internal/repository/mock"
 
 	"github.com/gin-gonic/gin"
@@ -104,4 +106,44 @@ func TestRequireRoleMiddleware(t *testing.T) {
 			t.Fatalf("expected 200, got %d", w.Code)
 		}
 	})
+
+	t.Run("caches role lookup per roleID across requests", func(t *testing.T) {
+		countingRepo := &countingRoleRepo{RoleRepository: roleRepo}
+		admin, _ := roleRepo.FindByName(context.Background(), "ADMIN")
+
+		r := gin.New()
+		r.Use(func(c *gin.Context) {
+			c.Set(middleware.UserSessionContextKey, model.UserSession{
+				UserID: uuid.New(),
+				Email:  "admin@example.com",
+				RoleID: &admin.ID,
+			})
+		})
+		r.GET("/admin-only", middleware.RequireRole(countingRepo, "ADMIN"), func(c *gin.Context) {
+			c.String(http.StatusOK, "ok")
+		})
+
+		for i := 0; i < 3; i++ {
+			req := httptest.NewRequest(http.MethodGet, "/admin-only", nil)
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				t.Fatalf("request %d: expected 200, got %d", i+1, w.Code)
+			}
+		}
+
+		if countingRepo.findByIDCalls != 1 {
+			t.Fatalf("expected FindByID to be called once due to cache, got %d", countingRepo.findByIDCalls)
+		}
+	})
+}
+
+type countingRoleRepo struct {
+	repository.RoleRepository
+	findByIDCalls int
+}
+
+func (c *countingRoleRepo) FindByID(ctx context.Context, id int) (*entity.Role, error) {
+	c.findByIDCalls++
+	return c.RoleRepository.FindByID(ctx, id)
 }
