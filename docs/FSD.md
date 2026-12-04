@@ -402,7 +402,7 @@ Seluruh endpoint `GET` berbasis daftar/tabel wajib mendukung parameter kueri sta
 #### F-6.1 Ticket Checkout & Inventory Reservation
 - **Akses**: `USER` (Pengguna terautentikasi).
 - **Endpoint**:
-  - `POST /api/orders/checkout`: Membuat pesanan tiket baru dan menahan (*reserve*) kuota selama **15 menit**.
+  - `POST /api/orders/checkout`: Membuat pesanan tiket baru dan menahan (*reserve*) kuota selama `RESERVATION_TTL_MINUTES` (default **15 menit** dari `global_parameters`).
 - **Headers Wajib**:
   - `Idempotency-Key`: string unik (UUID) yang disimpan di Redis untuk mencegah *duplicate order* akibat klik ganda atau *network retry*.
 - **Input**:
@@ -416,11 +416,12 @@ Seluruh endpoint `GET` berbasis daftar/tabel wajib mendukung parameter kueri sta
         "seatIds": ["uuid-seat-1", "uuid-seat-2"] // Wajib untuk kategori SEATED (jumlah == quantity); kosongkan untuk kategori AREA
       }
     ],
+    "voucherCodes": ["ORG10", "PLATFORM5"], // Opsional (maksimal 1 voucher ORGANIZER + 1 voucher PLATFORM)
     "paymentMethod": "QRIS"
   }
   ```
 - **Aturan Bisnis & Concurrency Control**:
-  1. Event wajib berstatus `PUBLISHED`, dan `pricing_phase` yang dipilih wajib sedang berada dalam rentang waktu aktif (`start_at <= now() <= end_at`).
+  1. Event wajib berstatus `PUBLISHED`, `pricing_phase` wajib sedang aktif (`start_at <= now() <= end_at`), dan total `quantity` seluruh item dalam satu order tidak boleh melebihi `MAX_TICKETS_PER_ORDER` (`global_parameters`).
   2. Validasi tipe kursi kategori tiket (`ticket_types.seating_type`):
      - Jika `SEATED`: `seatIds` wajib diisi dengan jumlah tepat sama dengan `quantity` dan tidak boleh ada duplikat ID.
      - Jika `AREA`: `seatIds` wajib kosong/tidak dikirim (`400 Bad Request` jika disertakan).
@@ -429,17 +430,24 @@ Seluruh endpoint `GET` berbasis daftar/tabel wajib mendukung parameter kueri sta
      - `inventories.sold + inventories.reserved + quantity <= inventories.quota`
      - `pricing_phases.sold + quantity <= pricing_phases.quota`
      - Jika kuota tidak mencukupi, batalkan transaksi dan kembalikan `422 Unprocessable Entity`.
-  5. Tambahkan `inventories.reserved += quantity`. Untuk kategori `SEATED`, ubah status `seats` menjadi `RESERVED` dengan `reserved_by_order_id = order.id` dan `reserved_until = order.expires_at`.
-  6. Simpan snapshot transaksi ke tabel `orders` (`status = "PENDING"`, `total_amount` tipe `NUMERIC(15, 2)`, `expires_at = now() + 15 minutes`), `order_items` (`unit_price` dan `subtotal` immutable), serta `payments` (`status = "PENDING"`).
+  5. **Validasi & Stacking Voucher (jika `voucherCodes` diisi)**:
+     - Kunci seluruh voucher terkait dengan `SELECT ... FOR UPDATE` **terurut berdasarkan `vouchers.id`**.
+     - Maksimal 1 voucher ber-scope `ORGANIZER` (harus cocok dengan `event_id` — dan `ticket_type_id` jika diset) + 1 voucher ber-scope `PLATFORM`. Tolak dengan `400 Bad Request` jika menumpuk dua voucher dari scope yang sama.
+     - Pastikan voucher aktif (`is_active == true`), berada dalam rentang `start_at <= now() <= end_at`, `used_count < quota`, batas pemakaian per user (`max_usage_per_user`) belum terlampaui, dan `subtotal_amount >= min_order_amount`.
+     - Hitung diskon berurutan (**ORGANIZER dulu terhadap subtotal -> PLATFORM terhadap sisa nilai**), tambahkan `vouchers.used_count += 1`, dan catat ke `voucher_usages` (`status = "APPLIED"`).
+  6. **Kalkulasi Biaya & Snapshot Order**:
+     - Hitung `platform_fee_amount` menggunakan `PLATFORM_FEE_PERCENT` (dari `global_parameters`) atas `subtotal_amount - discount_amount`, lalu hitung `total_amount = subtotal_amount - discount_amount + platform_fee_amount` (semua `NUMERIC(15, 2)`).
+     - Tambahkan `inventories.reserved += quantity`. Untuk kategori `SEATED`, ubah status `seats` menjadi `RESERVED` dengan `reserved_by_order_id = order.id` dan `reserved_until = order.expires_at`.
+     - Simpan snapshot transaksi ke tabel `orders` (`status = "PENDING"`, `subtotal_amount`, `discount_amount`, `platform_fee_amount`, `total_amount`, `expires_at = now() + RESERVATION_TTL_MINUTES`), `order_items` (`unit_price` dan `subtotal` immutable), serta `payments` (`status = "PENDING"`).
 
 #### F-6.2 Order History, Detail & Reservation Expiry Release
 - **Akses**: `USER` (Pemilik pesanan) dan `ADMIN`/`SUPER_ADMIN`.
 - **Endpoint**:
   - `GET /api/orders`: Riwayat pesanan pengguna yang sedang login (mendukung `BaseListParams` + filter `status`).
-  - `GET /api/orders/:id`: Detail pesanan beserta rincian `order_items`, status `payments`, dan daftar `tickets` (termasuk `qrToken` jika pesanan sudah `PAID`).
+  - `GET /api/orders/:id`: Detail pesanan beserta rincian `order_items`, `subtotalAmount`, `discountAmount`, `platformFeeAmount`, `totalAmount`, status `payments`, dan daftar `tickets` (termasuk `qrToken` jika pesanan sudah `PAID`).
   - `POST /api/orders/:id/cancel`: Membatalkan pesanan yang masih berstatus `PENDING` secara mandiri.
-- **Aturan Bisnis Expiration (TTL 15 Menit)**:
-  - Jika pesanan `PENDING` telah melewati `expires_at` (atau dibatalkan pengguna), status `orders` dan `payments` diubah menjadi `EXPIRED` / `CANCELLED`, kuota yang ditahan dikembalikan ke `inventories` (`inventories.reserved -= quantity`), dan kursi terkait (`seats.reserved_by_order_id == order.id`) dikembalikan ke `status = "AVAILABLE"` (`reserved_by_order_id = NULL`, `reserved_until = NULL`) dalam satu transaksi database.
+- **Aturan Bisnis Expiration (TTL Dinamis)**:
+  - Jika pesanan `PENDING` telah melewati `expires_at` (atau dibatalkan pengguna), status `orders` dan `payments` diubah menjadi `EXPIRED` / `CANCELLED`, kuota yang ditahan dikembalikan ke `inventories` (`inventories.reserved -= quantity`), kursi terkait (`seats.reserved_by_order_id == order.id`) dikembalikan ke `status = "AVAILABLE"` (`reserved_by_order_id = NULL`, `reserved_until = NULL`), dan penggunaan voucher (`voucher_usages`) ditandai `RELEASED` dengan `vouchers.used_count -= 1` dalam satu transaksi database.
 
 #### F-6.3 Payment Webhook & E-Ticket (QR) Generation
 - **Akses**: Publik / Payment Gateway Callback (Dilindungi verifikasi signature token provider).
@@ -452,7 +460,7 @@ Seluruh endpoint `GET` berbasis daftar/tabel wajib mendukung parameter kueri sta
     2. Finalisasi kuota pada `inventories` (`channel = "ONLINE"`): `reserved -= quantity` dan `sold += quantity`, serta tambahkan `pricing_phases.sold += quantity`. Untuk item kategori `SEATED`, ubah status kursi terkait di `seats` menjadi `SOLD`.
     3. **Generate E-Ticket (`tickets`)**: Buat record tiket individu sebanyak total `quantity` pada `order_items` dengan `status = "ISSUED"`, `ticket_code` unik, `seat_id` (jika kategori `SEATED`), dan `qr_token` yang dienkripsi menggunakan **AES-256-GCM** (memuat payload JSON terenkripsi: `ticketId`, `orderId`, `eventId`).
     4. Kirim email bukti pembayaran & e-ticket ke `orders.buyer_email`.
-  - Jika status pembayaran gagal/kedaluwarsa (`EXPIRED` / `FAILED`) dan pesanan masih `PENDING`: ubah status menjadi `EXPIRED`, lepaskan `inventories.reserved -= quantity`, dan kembalikan status kursi terkait di `seats` menjadi `AVAILABLE`.
+  - Jika status pembayaran gagal/kedaluwarsa (`EXPIRED` / `FAILED`) dan pesanan masih `PENDING`: ubah status menjadi `EXPIRED`, lepaskan `inventories.reserved -= quantity`, kembalikan status kursi terkait di `seats` menjadi `AVAILABLE`, serta tandai `voucher_usages.status = "RELEASED"` dan `vouchers.used_count -= 1`.
 
 #### F-6.4 Gate Check-In & QR Ticket Validation
 - **Akses**: `ORGANIZER` (Lead Organizer & Co-Organizer) dan `STAFF` yang ditugaskan pada event terkait di tabel `event_organizers`.
@@ -468,5 +476,168 @@ Seluruh endpoint `GET` berbasis daftar/tabel wajib mendukung parameter kueri sta
   1. Verifikasi bahwa pemindai (`actor`) adalah Lead Organizer (`events.organizer_id`) atau terdaftar di `event_organizers` untuk `eventId` tersebut. Jika bukan, tolak dengan `403 Forbidden`.
   2. Dekripsi `qrToken` menggunakan **AES-256-GCM**. Jika gagal didekripsi atau `eventId` di dalam payload tidak cocok dengan `:eventId` pada URL, tolak dengan `400 Bad Request` ("Tiket tidak valid atau palsu").
   3. Kunci baris `tickets` dengan `SELECT ... FOR UPDATE`:
+     - Jika `tickets.status == "REVOKED"` (berasal dari order yang telah di-refund), tolak dengan `422 Unprocessable Entity` ("Tiket sudah dibatalkan / di-refund").
      - Jika `tickets.status == "USED"`, tolak dengan `409 Conflict` beserta waktu `checked_in_at` sebelumnya ("Tiket sudah digunakan").
      - Jika `tickets.status == "ISSUED"`, ubah status menjadi `USED`, set `checked_in_at = now()`, dan kembalikan detail pemilik tiket, kategori tiket, serta label kursi jika kategori `SEATED` (`200 OK`).
+
+---
+
+### FD-7.0: Dashboard, Sales & Check-In Analytics
+
+*(Catatan: Seluruh agregasi pendapatan & penjualan tiket online pada modul ini hanya menghitung transaksi yang berstatus **`PAID`**, serta menggunakan tipe `NUMERIC(15, 2)` untuk nilai moneter).*
+
+#### F-7.1 Platform Admin Overview Dashboard
+- **Akses**: `SUPER_ADMIN` dan `ADMIN`.
+- **Endpoint**:
+  - `GET /api/admin/dashboard/overview`: Ringkasan metrik platform secara keseluruhan untuk panel Admin.
+- **Query Parameters**:
+  - `startDate` & `endDate` (opsional, format ISO-8601 / `YYYY-MM-DD`, default: 30 hari terakhir untuk `revenueTrend`).
+- **Output & Aturan Bisnis**:
+  - `userSummary`: total pengguna aktif/tersuspend yang dikelompokkan berdasarkan role (`ADMIN`, `ORGANIZER`, `STAFF`, `USER`).
+  - `pendingApplicationsCount`: jumlah pengajuan kemitraan organizer (`organizer_applications`) yang masih berstatus `PENDING`.
+  - `eventSummary`: jumlah event berdasarkan status (`DRAFT`, `PUBLISHED`, `COMPLETED`, `CANCELLED`).
+  - `salesSummary`: total `paidOrders`, total tiket terjual (`onlineTicketsSold` + `offlineTicketsSold`), dan total pendapatan kotor (`grossRevenue`, `NUMERIC(15, 2)`).
+  - `revenueTrend`: deret harian (`date`, `paidOrders`, `ticketsSold`, `revenue`) untuk grafik tren penjualan platform.
+
+#### F-7.2 Organizer Portfolio Overview Dashboard
+- **Akses**: `ORGANIZER`.
+- **Endpoint**:
+  - `GET /api/organizers/dashboard/overview`: Ringkasan performa seluruh event yang dikelola oleh organizer yang sedang login (mencakup event sebagai **Lead Organizer** maupun **Co-Organizer**).
+- **Query Parameters**:
+  - `startDate` & `endDate` (opsional, untuk memfilter ringkasan penjualan dalam rentang tanggal tertentu).
+- **Output & Aturan Bisnis**:
+  - `eventSummary`: jumlah event yang dikelola per status (`DRAFT`, `PUBLISHED`, `COMPLETED`, `CANCELLED`).
+  - `activeStaffCount`: jumlah staf aktif yang terdaftar di bawah naungan organizer pada tabel `organizer_staffs`.
+  - `salesSummary`: akumulasi tiket terjual per kanal (`onlineTicketsSold`, `offlineTicketsSold`) dan total pendapatan online (`grossRevenue`).
+  - `upcomingEvents`: daftar event `PUBLISHED` terdekat beserta ringkasan `totalQuota`, `totalSold`, dan `soldPercentage`.
+
+#### F-7.3 Event-Level Sales, Inventory & Check-In Analytics
+- **Akses**: `ORGANIZER` (Lead Organizer & Co-Organizer yang terdaftar pada event terkait) serta `ADMIN` / `SUPER_ADMIN`.
+- **Endpoint**:
+  - `GET /api/events/:eventId/analytics`: Laporan analitik penjualan, okupansi kuota dua kanal, gelombang harga, dan progres check-in untuk satu event tertentu.
+- **Aturan Bisnis & Output**:
+  - Tolak dengan `403 Forbidden` jika `ORGANIZER` pemanggil bukan Lead Organizer (`events.organizer_id`) maupun anggota tim dengan peran `CO_ORGANIZER` pada `event_organizers` untuk event tersebut.
+  - `revenueSummary`: `paidOrders`, `grossRevenue` (online), dan rata-rata nilai pesanan (`averageOrderValue`).
+  - `inventorySummary`:
+    - Rekap total lintas kategori: `totalOnlineQuota`, `onlineSold`, `onlineReserved`, `totalOfflineQuota`, `offlineSold`.
+    - Rincian per `ticketType` (termasuk `seatingType`, rincian stok `ONLINE` & `OFFLINE`, serta performa per `pricingPhase`: `quota`, `sold`, `revenue`).
+  - `checkInSummary`: `totalIssuedTickets`, `checkedInCount` (`tickets.status == "USED"`), `remainingCount` (`tickets.status == "ISSUED"`), dan `checkInRate` (persentase `0.00`–`100.00`).
+  - `salesTrend`: deret harian penjualan tiket & pendapatan event untuk visualisasi grafik.
+
+#### F-7.4 Event Attendee & Check-In List
+- **Akses**: `ORGANIZER` (Lead Organizer & Co-Organizer), `STAFF` yang ditugaskan pada event terkait (`event_organizers`), serta `ADMIN` / `SUPER_ADMIN`.
+- **Endpoint**:
+  - `GET /api/events/:eventId/attendees`: Daftar peserta/pemegang e-ticket pada event tertentu untuk pemantauan gerbang masuk (*gate*) dan verifikasi status check-in.
+- **Query Parameters**:
+  - Mendukung standar `BaseListParams` (`page`, `pageSize`, `search` berdasarkan `ticketCode`, `orderCode`, nama/email pembeli, atau label kursi, `sortBy`, `sortOrder`, `startDate`, `endDate`) ditambah filter:
+    - `ticketTypeId` (opsional, UUID)
+    - `checkInStatus` (opsional: `"ISSUED"` atau `"USED"`)
+- **Aturan Bisnis & Keamanan**:
+  - Tolak dengan `403 Forbidden` jika `ORGANIZER` / `STAFF` pemanggil bukan Lead Organizer maupun anggota `event_organizers` pada event tersebut.
+  - Hanya menampilkan tiket dari pesanan yang sudah lunas (`orders.status == "PAID"`).
+  - Mengembalikan `ticketId`, `ticketCode`, `orderCode`, `buyerName`, `buyerEmail`, `ticketTypeName`, `seatLabel` (jika `SEATED`), `status` (`ISSUED` / `USED`), dan `checkedInAt`. **Dilarang** mengekspos `qrToken` mentah pada endpoint daftar ini demi mencegah penyalahgunaan tiket di gate.
+
+---
+
+### FD-8.0: Audit Logs & Security Monitoring
+
+*(Catatan: Tabel `audit_logs` dan `login_attempts` bersifat **Append-Only / No Delete**. Sesuai aturan proyek, `audit_logs` HANYA mencatat mutasi data bisnis oleh pengguna/admin — log HTTP/error aplikasi tetap dicatat melalui stdout logger bawaan Go, bukan ke database).*
+
+#### F-8.1 Business Audit Trail (`audit_logs`)
+- **Akses**: `SUPER_ADMIN` dan `ADMIN`.
+- **Endpoint**:
+  - `GET /api/admin/audit-logs`: Daftar jejak audit mutasi bisnis di sistem.
+  - `GET /api/admin/audit-logs/:id`: Detail satu catatan audit beserta perbandingan `oldData` dan `newData`.
+- **Query Parameters (`GET /api/admin/audit-logs`)**:
+  - Mendukung standar `BaseListParams` (`page`, `pageSize`, `search` pada `action`/`entityType`/`ipAddress`, `sortBy`, `sortOrder`, `startDate`, `endDate`) ditambah filter:
+    - `userId` (opsional, UUID aktor pelaku mutasi)
+    - `action` (opsional, contoh: `CREATE`, `UPDATE`, `STATUS_CHANGE`, `REVIEW`, `CHECK_IN`)
+    - `entityType` (opsional, contoh: `USER`, `ORGANIZER_APPLICATION`, `EVENT`, `TICKET_TYPE`, `PRICING_PHASE`, `ORDER`)
+    - `entityId` (opsional, UUID entitas target)
+- **Aturan Bisnis & Keamanan**:
+  - Setiap mutasi data bisnis penting (seperti ubah status/role user, review pengajuan organizer, publikasi/batal event, perubahan harga/kuota, pembatalan order, dan check-in gate) mencatat `userId`, `action`, `entityType`, `entityId`, snapshot `oldData` & `newData` (JSONB), `ipAddress` (diambil dengan aman setelah `SetTrustedProxies(nil)`), serta `userAgent`.
+  - **Sanitasi Data Sensitif**: Field sensitif seperti `passwordHash`, `tokenHash`, `refreshToken`, `qrToken`, dan kode OTP **wajib disensor/dihapus** sebelum disimpan ke `oldData` maupun `newData`.
+
+#### F-8.2 Login Attempts Tracking & Monitoring (`login_attempts`)
+- **Akses**: `SUPER_ADMIN` dan `ADMIN`.
+- **Endpoint**:
+  - `GET /api/admin/login-attempts`: Daftar riwayat percobaan login (sukses maupun gagal) untuk pemantauan keamanan & deteksi brute-force.
+- **Query Parameters**:
+  - Mendukung standar `BaseListParams` (`page`, `pageSize`, `search` pada `email`/`ipAddress`/`failureReason`, `sortBy`, `sortOrder`, `startDate`, `endDate`) ditambah filter:
+    - `success` (opsional: `true` atau `false`)
+    - `email` (opsional, dinormalisasi lowercase)
+    - `ipAddress` (opsional)
+- **Aturan Bisnis**:
+  - Setiap percobaan login (Password, OTP, maupun Google OAuth) dicatat ke `login_attempts` dengan `email` (lowercase), `userId` (nullable jika email belum terdaftar), `ipAddress`, `success` (`bool`), dan `failureReason` terstandar (contoh: `INVALID_PASSWORD`, `USER_NOT_FOUND`, `ACCOUNT_SUSPENDED`, `INVALID_OTP`, `UNVERIFIED_OAUTH_EMAIL`).
+  - **Dilarang** menyimpan kata sandi mentah atau kode OTP pada `login_attempts`.
+  - Kegagalan penulisan log ke `login_attempts` bersifat *best-effort* (dicatat ke stdout logger agar tidak memblokir alur login pengguna).
+
+---
+
+### FD-9.0: Promotions (Vouchers), Refunds & Global System Parameters
+
+#### F-9.1 Voucher & Promotion Management (`vouchers`)
+- **Akses**:
+  - `GET /api/vouchers`: `SUPER_ADMIN` / `ADMIN` (semua voucher) & `ORGANIZER` (voucher milik event yang dikelola).
+  - `POST /api/vouchers`, `PUT /api/vouchers/:id`, `PATCH /api/vouchers/:id/status`: `SUPER_ADMIN` / `ADMIN` (khusus `scope = "PLATFORM"`) & `ORGANIZER` (khusus `scope = "ORGANIZER"` pada event di mana ia merupakan Lead Organizer).
+  - `POST /api/vouchers/validate`: `USER` (pengguna terautentikasi untuk simulasi diskon & platform fee sebelum checkout).
+- **Endpoint & Input (`POST /api/vouchers`)**:
+  ```json
+  {
+    "code": "EARLYFEST20",
+    "scope": "ORGANIZER", // "PLATFORM" atau "ORGANIZER"
+    "eventId": "uuid-event", // Wajib untuk ORGANIZER; wajib null untuk PLATFORM
+    "ticketTypeId": null, // Opsional untuk membatasi ke 1 kategori tiket
+    "discountType": "PERCENTAGE", // "PERCENTAGE" atau "FIXED_AMOUNT"
+    "discountValue": 20.00,
+    "maxDiscountAmount": 100000.00, // Opsional, cap maksimum untuk PERCENTAGE
+    "minOrderAmount": 200000.00,
+    "quota": 100,
+    "maxUsagePerUser": 1,
+    "startAt": "2026-12-01T00:00:00Z",
+    "endAt": "2026-12-15T23:59:59Z"
+  }
+  ```
+- **Aturan Bisnis**:
+  - `code` dinormalisasi menjadi uppercase tanpa spasi dan bersifat unik di sistem (`409 Conflict` jika sudah ada).
+  - Jika `discountType == "PERCENTAGE"`, wajib `0 < discountValue <= 100`; jika `"FIXED_AMOUNT"`, wajib `discountValue > 0`. Seluruh nilai moneter memakai `NUMERIC(15, 2)`.
+  - Pada `PUT /api/vouchers/:id`, `quota` baru dilarang lebih kecil dari `used_count` (`422 Unprocessable Entity`).
+  - `GET /api/vouchers` mendukung `BaseListParams` ditambah filter `scope`, `eventId`, dan `isActive`.
+  - `POST /api/vouchers/validate` menerima daftar `items` + `voucherCodes` (maksimal 1 `ORGANIZER` + 1 `PLATFORM`) dan mengembalikan estimasi `subtotalAmount`, `discountAmount`, `platformFeeAmount`, serta `totalAmount`.
+
+#### F-9.2 Paid Order Refund Workflow (`refunds`)
+- **Akses**:
+  - `POST /api/orders/:id/refund` & `GET /api/orders/:id/refund`: `USER` (Pemilik order).
+  - `GET /api/admin/refunds` & `PATCH /api/admin/refunds/:id/review`: `SUPER_ADMIN` dan `ADMIN`.
+- **Endpoint**:
+  - `POST /api/orders/:id/refund`: Mengajukan **Full-Order Refund** pada order berstatus `PAID` dengan menyertakan `reason` (wajib, min 10 karakter).
+  - `GET /api/orders/:id/refund`: Melihat status pengajuan refund milik order terkait.
+  - `GET /api/admin/refunds`: Daftar pengajuan refund (mendukung `BaseListParams` + filter `status`: `PENDING`, `APPROVED`, `REJECTED`).
+  - `PATCH /api/admin/refunds/:id/review`: Menyetujui (`APPROVED`) atau menolak (`REJECTED` beserta opsional `rejectionReason`) pengajuan refund.
+- **Aturan Bisnis**:
+  - Tolak pengajuan (`422 Unprocessable Entity`) jika:
+    - `orders.status != "PAID"`.
+    - Terdapat minimal 1 tiket pada order tersebut yang sudah berstatus `USED`.
+    - Waktu pengajuan melewati `events.start_time - REFUND_DEADLINE_HOURS` (kecuali jika `events.status == "CANCELLED"`).
+  - Tolak dengan `409 Conflict` jika order sudah memiliki pengajuan refund berstatus `PENDING` atau `APPROVED`.
+  - **Perhitungan `refundAmount`**:
+    - Jika `events.status == "CANCELLED"`: `refundAmount = orders.total_amount` (100% termasuk `platform_fee_amount`).
+    - Selain itu: `refundAmount = orders.total_amount - orders.platform_fee_amount` (`platform_fee_amount` non-refundable).
+  - Saat `PATCH /api/admin/refunds/:id/review` memilih `APPROVED`, sistem menjalankan **1 transaksi database (`SELECT ... FOR UPDATE`)**:
+    1. Ubah `refunds.status = "APPROVED"`, `reviewed_by`, `reviewed_at`, `refunded_at = now()`.
+    2. Ubah `orders.status = "REFUNDED"` dan `payments.status = "REFUNDED"`.
+    3. Ubah seluruh tiket pada order tersebut menjadi `tickets.status = "REVOKED"`.
+    4. Kembalikan stok `inventories.sold -= quantity`, `pricing_phases.sold -= quantity`, serta kembalikan `seats.status = "AVAILABLE"` (jika kategori `SEATED`).
+    5. Catat mutasi ke `audit_logs` dan kirim email notifikasi status refund ke `orders.buyer_email`.
+
+#### F-9.3 Dynamic Global Parameters (`global_parameters`)
+- **Akses**:
+  - `GET /api/admin/settings`: `SUPER_ADMIN` dan `ADMIN`.
+  - `PUT /api/admin/settings/:key`: Hanya `SUPER_ADMIN`.
+- **Endpoint**:
+  - `GET /api/admin/settings`: Daftar seluruh parameter konfigurasi sistem (`key`, `value`, `valueType`, `description`, `updatedBy`, `updatedAt`).
+  - `PUT /api/admin/settings/:key`: Memperbarui nilai parameter (`value` wajib sesuai `valueType`: `INT`, `DECIMAL`, `BOOL`, atau `STRING`).
+- **Parameter Awal (Seeded)** & **Aturan Cache**:
+  - Parameter default: `RESERVATION_TTL_MINUTES` (`15`), `PLATFORM_FEE_PERCENT` (`5.00`), `MAX_TICKETS_PER_ORDER` (`5`), `INVITE_TTL_HOURS` (`24`), `REFUND_DEADLINE_HOURS` (`24`).
+  - Pembacaan parameter menggunakan **cache Redis** dengan mekanisme *fail-open* fallback ke PostgreSQL jika Redis sedang tidak tersedia.
+  - Setiap perubahan via `PUT /api/admin/settings/:key` wajib langsung meng-invalidate cache Redis untuk key tersebut dan mencatat `oldData`/`newData` ke `audit_logs`.
