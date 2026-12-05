@@ -86,6 +86,21 @@ func TestOptionalAuthMiddleware(t *testing.T) {
 			header:   "Bearer " + validToken,
 			wantBody: `{"authenticated":true,"userId":"` + userID.String() + `"}`,
 		},
+		{
+			name:     "lowercase bearer scheme sets session",
+			header:   "bearer " + validToken,
+			wantBody: `{"authenticated":true,"userId":"` + userID.String() + `"}`,
+		},
+		{
+			name:     "uppercase BEARER scheme sets session",
+			header:   "BEARER " + validToken,
+			wantBody: `{"authenticated":true,"userId":"` + userID.String() + `"}`,
+		},
+		{
+			name:     "bearer with extra parts ignored gracefully",
+			header:   "Bearer " + validToken + " extra",
+			wantBody: `{"authenticated":false}`,
+		},
 	}
 
 	for _, tc := range tests {

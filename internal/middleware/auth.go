@@ -11,6 +11,14 @@ import (
 
 const UserSessionContextKey = "user_session"
 
+func extractBearerToken(authHeader string) (string, bool) {
+	parts := strings.Split(authHeader, " ")
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || parts[1] == "" {
+		return "", false
+	}
+	return parts[1], true
+}
+
 // AuthMiddleware validates JWT Bearer token and injects UserSession into context
 func AuthMiddleware(jwtSecret string) gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -21,14 +29,12 @@ func AuthMiddleware(jwtSecret string) gin.HandlerFunc {
 			return
 		}
 
-		parts := strings.Split(authHeader, " ")
-		if len(parts) != 2 || strings.ToLower(parts[0]) != "bearer" {
+		tokenStr, ok := extractBearerToken(authHeader)
+		if !ok {
 			util.RespondUnauthorized(c, "Invalid Authorization header format")
 			c.Abort()
 			return
 		}
-
-		tokenStr := parts[1]
 		claims, err := util.ValidateJWT(jwtSecret, tokenStr)
 		if err != nil {
 			util.RespondUnauthorized(c, err.Error())
@@ -52,7 +58,7 @@ func AuthMiddleware(jwtSecret string) gin.HandlerFunc {
 func OptionalAuthMiddleware(jwtSecret string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		authHeader := c.GetHeader("Authorization")
-		if token, ok := strings.CutPrefix(authHeader, "Bearer "); ok && token != "" {
+		if token, ok := extractBearerToken(authHeader); ok {
 			if claims, err := util.ValidateJWT(jwtSecret, token); err == nil {
 				c.Set(UserSessionContextKey, model.UserSession{
 					UserID: claims.UserID,
