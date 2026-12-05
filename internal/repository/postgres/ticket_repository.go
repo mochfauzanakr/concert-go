@@ -204,19 +204,33 @@ func (r *ticketRepositoryImpl) DeleteInventoriesByTicketTypeID(ctx context.Conte
 
 func (r *ticketRepositoryImpl) HasOfflineSalesByEventID(ctx context.Context, eventID uuid.UUID) (bool, error) {
 	query := `
-		SELECT EXISTS (
-			SELECT 1
-			FROM inventories i
-			JOIN ticket_types tt ON tt.id = i.ticket_type_id
-			WHERE tt.event_id = $1 AND i.channel = $2 AND (i.sold > 0 OR i.reserved > 0)
-		)
+		SELECT i.sold, i.reserved
+		FROM inventories i
+		JOIN ticket_types tt ON tt.id = i.ticket_type_id
+		WHERE tt.event_id = $1 AND i.channel = $2
+		ORDER BY i.id ASC
+		FOR UPDATE OF i
 	`
-	var exists bool
-	if err := execer(ctx, r.db).QueryRowContext(ctx, query, eventID, entity.InventoryChannelOffline).Scan(&exists); err != nil {
+	rows, err := execer(ctx, r.db).QueryContext(ctx, query, eventID, entity.InventoryChannelOffline)
+	if err != nil {
 		log.Printf("[SQL Error - HasOfflineSalesByEventID] %v", err)
 		return false, err
 	}
-	return exists, nil
+	defer rows.Close()
+
+	for rows.Next() {
+		var sold, reserved int
+		if err := rows.Scan(&sold, &reserved); err != nil {
+			return false, err
+		}
+		if sold > 0 || reserved > 0 {
+			return true, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	return false, nil
 }
 
 func (r *ticketRepositoryImpl) DeleteOfflineInventoriesByEventID(ctx context.Context, eventID uuid.UUID) error {

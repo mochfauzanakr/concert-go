@@ -757,4 +757,105 @@ func TestEventUsecase_UpdateEvent_InventoryModeTransition(t *testing.T) {
 			t.Fatalf("expected only ONLINE inventory preserved after downgrade cleanup, got %+v", invs)
 		}
 	})
+
+	t.Run("re-checks offline sales inside transaction and preserves offline inventory if a sale occurs during banner upload", func(t *testing.T) {
+		eventRepo := mock.NewEventRepositoryMock()
+		organizerRepo := mock.NewOrganizerRepositoryMock()
+		userRepo := mock.NewUserRepositoryMock()
+		roleRepo := mock.NewRoleRepositoryMock()
+		ticketRepo := mock.NewTicketRepositoryMock()
+		tx := mock.NewTransactorMock()
+
+		evID := uuid.New()
+		eventRepo.SeedEvent(&entity.Event{
+			ID:            evID,
+			OrganizerID:   leadID,
+			Name:          "Transition Concert",
+			Status:        entity.EventStatusPublished,
+			InventoryMode: entity.InventoryModeDualChannel,
+		})
+		ttID := uuid.New()
+		offlineInvID := uuid.New()
+		ticketRepo.SeedTicketType(&entity.TicketType{ID: ttID, EventID: evID, Name: "VIP"})
+		ticketRepo.SeedInventory(&entity.Inventory{TicketTypeID: ttID, Channel: entity.InventoryChannelOnline, Quota: 100})
+		ticketRepo.SeedInventory(&entity.Inventory{ID: offlineInvID, TicketTypeID: ttID, Channel: entity.InventoryChannelOffline, Quota: 50, Sold: 0, Reserved: 0})
+
+		storage := &mockStorageService{
+			uploadFunc: func(ctx context.Context, fileHeader *multipart.FileHeader, folder string) (string, error) {
+				ticketRepo.SeedInventory(&entity.Inventory{
+					ID:           offlineInvID,
+					TicketTypeID: ttID,
+					Channel:      entity.InventoryChannelOffline,
+					Quota:        50,
+					Sold:         1,
+					Reserved:     0,
+				})
+				return "https://cdn.example.com/banners/new.jpg", nil
+			},
+		}
+		uc := usecase.NewEventUsecase(eventRepo, organizerRepo, userRepo, roleRepo, ticketRepo, tx, storage)
+
+		banner := &multipart.FileHeader{Filename: "banner.jpg", Size: 512}
+		_, err := uc.UpdateEvent(ctx, leadID, evID, baseReq(entity.InventoryModeOnlineOnly), banner)
+		var appErr *exception.AppException
+		if !errors.As(err, &appErr) || appErr.Code != 422 {
+			t.Fatalf("expected 422 AppException, got %v", err)
+		}
+
+		storedEv, _ := eventRepo.FindByID(ctx, evID)
+		if storedEv.InventoryMode != entity.InventoryModeDualChannel {
+			t.Fatalf("expected event inventoryMode to remain DUAL_CHANNEL, got %s", storedEv.InventoryMode)
+		}
+
+		invs, _ := ticketRepo.FindInventoriesByTicketTypeID(ctx, ttID)
+		var offlineInv *entity.Inventory
+		for _, inv := range invs {
+			if inv.Channel == entity.InventoryChannelOffline {
+				offlineInv = inv
+			}
+		}
+		if offlineInv == nil || offlineInv.Sold != 1 {
+			t.Fatalf("expected OFFLINE inventory with Sold=1 to be preserved, got %+v", invs)
+		}
+	})
+
+	t.Run("skips banner upload when offline sales already exist before downgrade", func(t *testing.T) {
+		eventRepo := mock.NewEventRepositoryMock()
+		organizerRepo := mock.NewOrganizerRepositoryMock()
+		userRepo := mock.NewUserRepositoryMock()
+		roleRepo := mock.NewRoleRepositoryMock()
+		ticketRepo := mock.NewTicketRepositoryMock()
+		tx := mock.NewTransactorMock()
+
+		evID := uuid.New()
+		eventRepo.SeedEvent(&entity.Event{
+			ID:            evID,
+			OrganizerID:   leadID,
+			Name:          "Transition Concert",
+			Status:        entity.EventStatusPublished,
+			InventoryMode: entity.InventoryModeDualChannel,
+		})
+		ttID := uuid.New()
+		ticketRepo.SeedTicketType(&entity.TicketType{ID: ttID, EventID: evID, Name: "VIP"})
+		ticketRepo.SeedInventory(&entity.Inventory{TicketTypeID: ttID, Channel: entity.InventoryChannelOffline, Quota: 50, Sold: 1, Reserved: 0})
+
+		uploaded := false
+		storage := &mockStorageService{
+			uploadFunc: func(ctx context.Context, fileHeader *multipart.FileHeader, folder string) (string, error) {
+				uploaded = true
+				return "https://cdn.example.com/banners/should-not-upload.jpg", nil
+			},
+		}
+		uc := usecase.NewEventUsecase(eventRepo, organizerRepo, userRepo, roleRepo, ticketRepo, tx, storage)
+
+		banner := &multipart.FileHeader{Filename: "banner.jpg", Size: 512}
+		_, err := uc.UpdateEvent(ctx, leadID, evID, baseReq(entity.InventoryModeOnlineOnly), banner)
+		var appErr *exception.AppException
+		if !errors.As(err, &appErr) || appErr.Code != 422 {
+			t.Fatalf("expected 422 AppException, got %v", err)
+		}
+		if uploaded {
+			t.Fatal("expected banner upload to be skipped when offline sales already exist")
+		}
+	})
 }

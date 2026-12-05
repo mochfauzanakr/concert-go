@@ -423,13 +423,19 @@ func (u *EventUsecase) UpdateEvent(
 	}
 
 	downgradingToOnline := ev.InventoryMode == entity.InventoryModeDualChannel && parsed.inventoryMode == entity.InventoryModeOnlineOnly
-	if downgradingToOnline && u.ticketRepo != nil {
-		hasOfflineSales, err := u.ticketRepo.HasOfflineSalesByEventID(ctx, ev.ID)
+	checkNoOfflineSales := func(checkCtx context.Context) error {
+		hasOfflineSales, err := u.ticketRepo.HasOfflineSalesByEventID(checkCtx, ev.ID)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if hasOfflineSales {
-			return nil, exception.UnprocessableEntity("cannot switch inventoryMode to ONLINE_ONLY while offline tickets are sold or reserved")
+			return exception.UnprocessableEntity("cannot switch inventoryMode to ONLINE_ONLY while offline tickets are sold or reserved")
+		}
+		return nil
+	}
+	if downgradingToOnline && bannerHeader != nil && u.ticketRepo != nil {
+		if err := checkNoOfflineSales(ctx); err != nil {
+			return nil, err
 		}
 	}
 
@@ -452,6 +458,9 @@ func (u *EventUsecase) UpdateEvent(
 
 	if downgradingToOnline && u.ticketRepo != nil {
 		cleanupAndSave := func(execCtx context.Context) error {
+			if err := checkNoOfflineSales(execCtx); err != nil {
+				return err
+			}
 			if err := u.ticketRepo.DeleteOfflineInventoriesByEventID(execCtx, ev.ID); err != nil {
 				return err
 			}
