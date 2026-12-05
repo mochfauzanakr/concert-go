@@ -22,6 +22,8 @@ type EventUsecase struct {
 	organizerRepo  repository.OrganizerRepository
 	userRepo       repository.UserRepository
 	roleRepo       repository.RoleRepository
+	ticketRepo     repository.TicketRepository
+	tx             repository.Transactor
 	storageService util.StorageService
 }
 
@@ -30,6 +32,8 @@ func NewEventUsecase(
 	organizerRepo repository.OrganizerRepository,
 	userRepo repository.UserRepository,
 	roleRepo repository.RoleRepository,
+	ticketRepo repository.TicketRepository,
+	tx repository.Transactor,
 	storageService util.StorageService,
 ) *EventUsecase {
 	return &EventUsecase{
@@ -37,6 +41,8 @@ func NewEventUsecase(
 		organizerRepo:  organizerRepo,
 		userRepo:       userRepo,
 		roleRepo:       roleRepo,
+		ticketRepo:     ticketRepo,
+		tx:             tx,
 		storageService: storageService,
 	}
 }
@@ -416,6 +422,23 @@ func (u *EventUsecase) UpdateEvent(
 		return nil, err
 	}
 
+	downgradingToOnline := ev.InventoryMode == entity.InventoryModeDualChannel && parsed.inventoryMode == entity.InventoryModeOnlineOnly
+	checkNoOfflineSales := func(checkCtx context.Context) error {
+		hasOfflineSales, err := u.ticketRepo.HasOfflineSalesByEventID(checkCtx, ev.ID)
+		if err != nil {
+			return err
+		}
+		if hasOfflineSales {
+			return exception.UnprocessableEntity("cannot switch inventoryMode to ONLINE_ONLY while offline tickets are sold or reserved")
+		}
+		return nil
+	}
+	if downgradingToOnline && bannerHeader != nil && u.ticketRepo != nil {
+		if err := checkNoOfflineSales(ctx); err != nil {
+			return nil, err
+		}
+	}
+
 	bannerURL, err := u.uploadOptionalImage(ctx, bannerHeader, "banners")
 	if err != nil {
 		return nil, err
@@ -433,7 +456,24 @@ func (u *EventUsecase) UpdateEvent(
 		ev.BannerURL = bannerURL
 	}
 
-	if err := u.eventRepo.Update(ctx, ev); err != nil {
+	if downgradingToOnline && u.ticketRepo != nil {
+		cleanupAndSave := func(execCtx context.Context) error {
+			if err := checkNoOfflineSales(execCtx); err != nil {
+				return err
+			}
+			if err := u.ticketRepo.DeleteOfflineInventoriesByEventID(execCtx, ev.ID); err != nil {
+				return err
+			}
+			return u.eventRepo.Update(execCtx, ev)
+		}
+		if u.tx != nil {
+			if err := u.tx.WithinTx(ctx, cleanupAndSave); err != nil {
+				return nil, err
+			}
+		} else if err := cleanupAndSave(ctx); err != nil {
+			return nil, err
+		}
+	} else if err := u.eventRepo.Update(ctx, ev); err != nil {
 		return nil, err
 	}
 	return u.buildEventDetail(ctx, ev)
